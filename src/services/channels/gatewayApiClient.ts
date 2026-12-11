@@ -9,6 +9,28 @@ const GATEWAY_URL = import.meta.env.VITE_GATEWAY_URL || 'http://localhost:5001';
 const GATEWAY_API_KEY = import.meta.env.VITE_GATEWAY_API_KEY || '';
 
 export class GatewayApiClient {
+  private static async fetchWithTimeout(
+    url: string,
+    options: RequestInit = {},
+    timeoutMs = 25000
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        ...options,
+        signal: controller.signal,
+      });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error('انتهت مهلة الاتصال بخادم الواتساب (Gateway). تأكد من تشغيل الخادم وحالة الاتصال.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private static async getHeaders(): Promise<HeadersInit> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -115,11 +137,11 @@ export class GatewayApiClient {
    * Send outbound message via Gateway (Baileys Web)
    */
   static async sendMessage(payload: WhatsAppOutboundPayload): Promise<WhatsAppOutboundResult> {
-    const response = await fetch(`${GATEWAY_URL}/api/messages/send`, {
+    const response = await this.fetchWithTimeout(`${GATEWAY_URL}/api/messages/send`, {
       method: 'POST',
       headers: await this.getHeaders(),
       body: JSON.stringify(payload),
-    });
+    }, 30000);
     if (!response.ok) {
       const err = await response.json().catch(() => ({ error: 'Failed to send WhatsApp message' }));
       throw new Error(err.error || `HTTP ${response.status}`);
@@ -131,11 +153,11 @@ export class GatewayApiClient {
    * Send outbound message via Meta WhatsApp Cloud API (routed securely through Gateway)
    */
   static async sendCloudMessage(payload: WhatsAppOutboundPayload): Promise<WhatsAppOutboundResult> {
-    const response = await fetch(`${GATEWAY_URL}/api/cloud/messages/send`, {
+    const response = await this.fetchWithTimeout(`${GATEWAY_URL}/api/cloud/messages/send`, {
       method: 'POST',
       headers: await this.getHeaders(),
       body: JSON.stringify(payload),
-    });
+    }, 30000);
     if (!response.ok) {
       const err = await response.json().catch(() => ({ error: 'Failed to send WhatsApp Cloud API message' }));
       throw new Error(err.error || `HTTP ${response.status}`);

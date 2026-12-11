@@ -237,6 +237,11 @@ export function createServer(): express.Express {
       );
 
       if (!result.success) {
+        logger.warn('Outbound WhatsApp delivery rejected', {
+          accountId: accountId || 'default',
+          recipientPhone,
+          error: result.error,
+        });
         return res.status(400).json(result);
       }
 

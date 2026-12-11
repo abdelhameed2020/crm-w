@@ -26,7 +26,9 @@ import {
   AlertTriangle,
   History,
   ShieldCheck,
+  RotateCcw,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { ChannelIcon } from '../../components/common/ChannelIcon';
 import { Badge } from '../../components/common/Badge';
 import { EmptyState } from '../../components/common/EmptyState';
@@ -79,6 +81,8 @@ export const InboxPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [messageInput, setMessageInput] = useState('');
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
 
   // Helper to resolve employee name cleanly
   const getEmployeeSenderName = (msg: Message) => {
@@ -193,6 +197,7 @@ export const InboxPage: React.FC = () => {
   // Real-time messages & customer details when conversation selected
   useEffect(() => {
     let isCurrent = true;
+    setSendError(null);
     if (!selectedConversation) {
       setMessages([]);
       setActiveCustomer(null);
@@ -290,10 +295,87 @@ export const InboxPage: React.FC = () => {
     setIsDraggingOver(false);
   };
 
+  // Shared WhatsApp text dispatch helper used by both initial send and retry
+  const dispatchWhatsAppText = async (
+    messageId: string,
+    accountId: string,
+    recipientPhone: string,
+    content: string
+  ): Promise<boolean> => {
+    try {
+      const delivery = await channelManager.sendMessage(
+        {
+          id: accountId,
+          type: 'whatsapp',
+          name: 'WhatsApp Account',
+          identifier: recipientPhone,
+          status: 'connected',
+          isActive: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        {
+          recipientId: recipientPhone,
+          content,
+        }
+      );
+
+      if (delivery.success) {
+        await MessagesService.updateMessageStatus(messageId, 'sent', delivery.externalMessageId);
+        setSendError(null);
+        return true;
+      }
+
+      const reason = delivery.error || 'تعذر تسليم الرسالة عبر بوابة واتساب';
+      console.warn('WhatsApp Gateway delivery failed:', reason);
+      setSendError(reason);
+      await MessagesService.updateMessageStatus(messageId, 'failed');
+      return false;
+    } catch (gwErr: unknown) {
+      const reason = gwErr instanceof Error ? gwErr.message : 'تعذر الاتصال بخادم بوابة واتساب';
+      console.error('Failed to dispatch via WhatsApp gateway:', gwErr);
+      setSendError(reason);
+      await MessagesService.updateMessageStatus(messageId, 'failed');
+      return false;
+    }
+  };
+
+  const handleRetryMessage = async (msg: Message) => {
+    if (!selectedConversation || retryingMessageId) return;
+    setRetryingMessageId(msg.id);
+    setSendError(null);
+
+    try {
+      let recipientPhone = selectedConversation.customerPhone || activeCustomer?.phone || '';
+      if (recipientPhone.replace(/[^\d]/g, '').length > 13) {
+        const resolved = await GatewayApiClient.resolvePhone(recipientPhone);
+        if (resolved && resolved !== recipientPhone) {
+          recipientPhone = resolved;
+        }
+      }
+      const accountId = selectedConversation.channelAccountId || 'default';
+
+      await MessagesService.updateMessageStatus(msg.id, 'sending');
+
+      if (selectedConversation.channel === 'whatsapp') {
+        await dispatchWhatsAppText(msg.id, accountId, recipientPhone, msg.content);
+      } else {
+        await MessagesService.updateMessageStatus(msg.id, 'sent');
+      }
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : 'فشلت إعادة إرسال الرسالة';
+      setSendError(reason);
+      await MessagesService.updateMessageStatus(msg.id, 'failed').catch(() => {});
+    } finally {
+      setRetryingMessageId(null);
+    }
+  };
+
   // Outbound message send (Supports pure text and multiple media files)
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if ((!messageInput.trim() && stagedFiles.length === 0) || !selectedConversation) return;
+    setSendError(null);
 
     const currentInput = messageInput.trim();
     const currentStaged = [...stagedFiles];
@@ -403,7 +485,9 @@ export const InboxPage: React.FC = () => {
                 });
               }
             } else {
-              console.warn('Failed delivering media message:', delivery.error);
+              const reason = delivery.error || 'تعذر تسليم الملف عبر بوابة واتساب';
+              console.warn('Failed delivering media message:', reason);
+              setSendError(reason);
               await MessagesService.updateMessageStatus(msgId, 'failed');
             }
           } else {
@@ -411,8 +495,10 @@ export const InboxPage: React.FC = () => {
               MessagesService.updateMessageStatus(msgId, 'sent');
             }, 500);
           }
-        } catch (sendErr) {
+        } catch (sendErr: unknown) {
+          const reason = sendErr instanceof Error ? sendErr.message : 'فشل إرسال الملف عبر بوابة واتساب';
           console.error('Error sending media message:', sendErr);
+          setSendError(reason);
           await MessagesService.updateMessageStatus(msgId, 'failed');
         }
       }
@@ -448,34 +534,7 @@ export const InboxPage: React.FC = () => {
       await MessagesService.createMessage(newMessage);
 
       if (selectedConversation.channel === 'whatsapp') {
-        try {
-          const delivery = await channelManager.sendMessage(
-            {
-              id: accountId,
-              type: 'whatsapp',
-              name: 'WhatsApp Account',
-              identifier: recipientPhone,
-              status: 'connected',
-              isActive: true,
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
-            },
-            {
-              recipientId: recipientPhone,
-              content: currentInput,
-            }
-          );
-
-          if (delivery.success) {
-            await MessagesService.updateMessageStatus(newMessage.id, 'sent', delivery.externalMessageId);
-          } else {
-            console.warn('WhatsApp Gateway delivery failed:', delivery.error);
-            await MessagesService.updateMessageStatus(newMessage.id, 'failed');
-          }
-        } catch (gwErr) {
-          console.error('Failed to dispatch via WhatsApp gateway:', gwErr);
-          await MessagesService.updateMessageStatus(newMessage.id, 'failed');
-        }
+        await dispatchWhatsAppText(newMessage.id, accountId, recipientPhone, currentInput);
       } else {
         setTimeout(() => {
           MessagesService.updateMessageStatus(newMessage.id, 'sent');
@@ -489,8 +548,10 @@ export const InboxPage: React.FC = () => {
           console.warn('Failed recording first response SLA:', slaErr);
         }
       }
-    } catch (err) {
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : 'تعذر حفظ أو إرسال الرسالة';
       console.error('Failed to send text message:', err);
+      setSendError(reason);
     }
   };
 
@@ -1292,13 +1353,30 @@ export const InboxPage: React.FC = () => {
                                 })}
                               </span>
                               {isOutgoing && (
-                                <span>
+                                <span className="inline-flex items-center gap-1">
                                   {msg.status === 'read' ? (
                                     <CheckCheck className="w-3 h-3 text-cyan-300" />
                                   ) : msg.status === 'delivered' ? (
                                     <CheckCheck className="w-3 h-3" />
                                   ) : msg.status === 'sent' ? (
                                     <Check className="w-3 h-3" />
+                                  ) : msg.status === 'failed' || Date.now() - (msg.timestamp || 0) > 30000 ? (
+                                    <span className="inline-flex items-center gap-1.5 text-red-200 font-semibold">
+                                      <AlertTriangle className="w-3 h-3 text-red-300" />
+                                      <span>{msg.status === 'failed' ? 'فشل الإرسال' : 'معلق'}</span>
+                                      {msg.messageType === 'text' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRetryMessage(msg)}
+                                          disabled={retryingMessageId === msg.id}
+                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white text-[9px] transition-colors cursor-pointer disabled:opacity-50"
+                                          title="إعادة إرسال الرسالة"
+                                        >
+                                          <RotateCcw className={`w-2.5 h-2.5 ${retryingMessageId === msg.id ? 'animate-spin' : ''}`} />
+                                          <span>إعادة</span>
+                                        </button>
+                                      )}
+                                    </span>
                                   ) : (
                                     <Loader2 className="w-3 h-3 animate-spin text-brand-200" />
                                   )}
@@ -1395,6 +1473,37 @@ export const InboxPage: React.FC = () => {
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
+                </div>
+              )}
+
+              {/* Delivery Error Banner */}
+              {sendError && (
+                <div className="px-4 py-2.5 bg-red-50 border-t border-red-200 flex items-center justify-between gap-3 text-xs text-red-800">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                    <div className="min-w-0">
+                      <span className="font-bold">فشل الإرسال: </span>
+                      <span>{sendError}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {user?.role === 'admin' && (sendError.includes('غير متصل') || sendError.includes('Gateway') || sendError.includes('خادم')) && (
+                      <Link
+                        to="/whatsapp-accounts"
+                        className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] transition-colors"
+                      >
+                        ربط حساب واتساب
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSendError(null)}
+                      className="p-1 hover:bg-red-100 rounded-full text-red-500 hover:text-red-700 cursor-pointer"
+                      title="إغلاق التنبيه"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
 
