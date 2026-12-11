@@ -1,0 +1,192 @@
+import crypto from 'crypto';
+
+interface ServiceAccount {
+  project_id: string;
+  client_email: string;
+  private_key: string;
+}
+
+let cachedToken: { token: string; expiresAt: number } | null = null;
+
+function parseServiceAccount(): ServiceAccount | null {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed.project_id && parsed.client_email && parsed.private_key) {
+      return parsed as ServiceAccount;
+    }
+  } catch {
+    // Invalid JSON
+  }
+  return null;
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function getGoogleAccessToken(sa: ServiceAccount): Promise<string> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (cachedToken && cachedToken.expiresAt > nowSec + 60) {
+    return cachedToken.token;
+  }
+
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64UrlEncode(
+    JSON.stringify({
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/datastore',
+      aud: 'https://oauth2.googleapis.com/token',
+      exp: nowSec + 3600,
+      iat: nowSec,
+    })
+  );
+
+  const unsigned = `${header}.${claim}`;
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(unsigned);
+  const signature = base64UrlEncode(sign.sign(sa.private_key.replace(/\\n/g, '\n')));
+  const jwt = `${unsigned}.${signature}`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt,
+    }),
+  });
+
+  const tokenData: any = await tokenRes.json();
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(tokenData.error_description || 'Failed to obtain Google OAuth token');
+  }
+
+  cachedToken = {
+    token: tokenData.access_token,
+    expiresAt: nowSec + (tokenData.expires_in || 3600),
+  };
+
+  return tokenData.access_token;
+}
+
+function toFirestoreValue(val: unknown): Record<string, any> {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return {
+      arrayValue: {
+        values: val.filter((v) => v !== undefined).map((v) => toFirestoreValue(v)),
+      },
+    };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        fields[k] = toFirestoreValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFirestoreValue(val: Record<string, any>): any {
+  if (!val) return null;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('stringValue' in val) return val.stringValue;
+  if ('arrayValue' in val) {
+    return (val.arrayValue?.values || []).map((v: any) => fromFirestoreValue(v));
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val.mapValue?.fields || {})) {
+      out[k] = fromFirestoreValue(v as any);
+    }
+    return out;
+  }
+  return null;
+}
+
+export async function getFirestoreDoc(collection: string, docId: string): Promise<Record<string, any> | null> {
+  const sa = parseServiceAccount();
+  if (!sa) return null;
+  const token = await getGoogleAccessToken(sa);
+  const url = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents/${collection}/${encodeURIComponent(docId)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) return null;
+  const data: any = await res.json();
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(data.fields || {})) {
+    out[k] = fromFirestoreValue(v as any);
+  }
+  return out;
+}
+
+export async function upsertFirestoreDoc(
+  collection: string,
+  docId: string,
+  payload: Record<string, unknown>
+): Promise<boolean> {
+  const sa = parseServiceAccount();
+  if (!sa) return false;
+  const token = await getGoogleAccessToken(sa);
+
+  const fields: Record<string, any> = {};
+  const fieldPaths: string[] = [];
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) {
+      fields[k] = toFirestoreValue(v);
+      fieldPaths.push(`updateMask.fieldPaths=${encodeURIComponent(k)}`);
+    }
+  }
+
+  const query = fieldPaths.length ? `?${fieldPaths.join('&')}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents/${collection}/${encodeURIComponent(docId)}${query}`;
+
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+
+  return res.ok;
+}
+
+export async function verifyFirebaseIdToken(idToken: string): Promise<boolean> {
+  const apiKey = process.env.VITE_FIREBASE_API_KEY;
+  if (!apiKey || apiKey.includes('your_')) {
+    return true; // Skip check only if API key env is not set
+  }
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!res.ok) return false;
+    const data: any = await res.json();
+    return Array.isArray(data.users) && data.users.length > 0;
+  } catch {
+    return false;
+  }
+}

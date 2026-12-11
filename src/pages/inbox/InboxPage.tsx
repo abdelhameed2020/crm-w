@@ -47,6 +47,7 @@ import { COLLECTIONS } from '../../services/firebase/collections';
 import { channelManager } from '../../services/channels/ChannelManager';
 import { processGatewaySync } from '../../services/channels/gatewaySyncWorker';
 import { GatewayApiClient } from '../../services/channels/gatewayApiClient';
+import { MessengerService } from '../../services/channels/messenger.service';
 import { AutoAssignmentService } from '../../services/assignment/AutoAssignmentService';
 import { SlaMonitorService } from '../../services/assignment/SlaMonitorService';
 import { useAuth } from '../../hooks/useAuth';
@@ -83,6 +84,7 @@ export const InboxPage: React.FC = () => {
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
+  const [isSyncingMessenger, setIsSyncingMessenger] = useState(false);
 
   // Helper to resolve employee name cleanly
   const getEmployeeSenderName = (msg: Message) => {
@@ -295,27 +297,53 @@ export const InboxPage: React.FC = () => {
     setIsDraggingOver(false);
   };
 
-  // Shared WhatsApp text dispatch helper used by both initial send and retry
-  const dispatchWhatsAppText = async (
+  const resolveMessengerRecipientId = (conv: Conversation, customer: Customer | null): string => {
+    const metaPsid = conv.metadata?.messengerPsid;
+    if (typeof metaPsid === 'string' && metaPsid.trim()) return metaPsid.trim();
+    const fieldPsid = customer?.customFields?.messengerPsid;
+    if (typeof fieldPsid === 'string' && fieldPsid.trim()) return fieldPsid.trim();
+    if (conv.customerId.startsWith('cust_fb_')) {
+      return conv.customerId.replace('cust_fb_', '');
+    }
+    return '';
+  };
+
+  const handleManualMessengerSync = async () => {
+    if (isSyncingMessenger) return;
+    setIsSyncingMessenger(true);
+    setSendError(null);
+    try {
+      await MessengerService.syncPageInbox();
+    } catch (err: unknown) {
+      setSendError(err instanceof Error ? err.message : 'تعذر مزامنة محادثات فيسبوك ماسنجر');
+    } finally {
+      setIsSyncingMessenger(false);
+    }
+  };
+
+  // Shared outbound text dispatch helper used by both initial send and retry (WhatsApp & Messenger)
+  const dispatchChannelText = async (
     messageId: string,
-    accountId: string,
-    recipientPhone: string,
+    conv: Conversation,
+    recipientId: string,
     content: string
   ): Promise<boolean> => {
+    const channel = conv.channel;
+    const accountId = conv.channelAccountId || 'default';
     try {
       const delivery = await channelManager.sendMessage(
         {
           id: accountId,
-          type: 'whatsapp',
-          name: 'WhatsApp Account',
-          identifier: recipientPhone,
+          type: channel,
+          name: channel === 'messenger' ? 'Facebook Messenger' : 'WhatsApp Account',
+          identifier: channel === 'messenger' ? accountId : recipientId,
           status: 'connected',
           isActive: true,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         },
         {
-          recipientId: recipientPhone,
+          recipientId,
           content,
         }
       );
@@ -326,14 +354,14 @@ export const InboxPage: React.FC = () => {
         return true;
       }
 
-      const reason = delivery.error || 'تعذر تسليم الرسالة عبر بوابة واتساب';
-      console.warn('WhatsApp Gateway delivery failed:', reason);
+      const reason = delivery.error || 'تعذر تسليم الرسالة عبر القناة المختارة';
+      console.warn('Channel delivery failed:', reason);
       setSendError(reason);
       await MessagesService.updateMessageStatus(messageId, 'failed');
       return false;
     } catch (gwErr: unknown) {
-      const reason = gwErr instanceof Error ? gwErr.message : 'تعذر الاتصال بخادم بوابة واتساب';
-      console.error('Failed to dispatch via WhatsApp gateway:', gwErr);
+      const reason = gwErr instanceof Error ? gwErr.message : 'تعذر الاتصال بخادم القناة';
+      console.error('Failed to dispatch via channel:', gwErr);
       setSendError(reason);
       await MessagesService.updateMessageStatus(messageId, 'failed');
       return false;
@@ -346,19 +374,23 @@ export const InboxPage: React.FC = () => {
     setSendError(null);
 
     try {
-      let recipientPhone = selectedConversation.customerPhone || activeCustomer?.phone || '';
-      if (recipientPhone.replace(/[^\d]/g, '').length > 13) {
-        const resolved = await GatewayApiClient.resolvePhone(recipientPhone);
-        if (resolved && resolved !== recipientPhone) {
-          recipientPhone = resolved;
+      let recipientId = '';
+      if (selectedConversation.channel === 'messenger') {
+        recipientId = resolveMessengerRecipientId(selectedConversation, activeCustomer);
+      } else {
+        recipientId = selectedConversation.customerPhone || activeCustomer?.phone || '';
+        if (recipientId.replace(/[^\d]/g, '').length > 13) {
+          const resolved = await GatewayApiClient.resolvePhone(recipientId);
+          if (resolved && resolved !== recipientId) {
+            recipientId = resolved;
+          }
         }
       }
-      const accountId = selectedConversation.channelAccountId || 'default';
 
       await MessagesService.updateMessageStatus(msg.id, 'sending');
 
-      if (selectedConversation.channel === 'whatsapp') {
-        await dispatchWhatsAppText(msg.id, accountId, recipientPhone, msg.content);
+      if (selectedConversation.channel === 'whatsapp' || selectedConversation.channel === 'messenger') {
+        await dispatchChannelText(msg.id, selectedConversation, recipientId, msg.content);
       } else {
         await MessagesService.updateMessageStatus(msg.id, 'sent');
       }
@@ -400,11 +432,16 @@ export const InboxPage: React.FC = () => {
         }
       : undefined;
 
-    let recipientPhone = selectedConversation.customerPhone || activeCustomer?.phone || '';
-    if (recipientPhone.replace(/[^\d]/g, '').length > 13) {
-      const resolved = await GatewayApiClient.resolvePhone(recipientPhone);
-      if (resolved && resolved !== recipientPhone) {
-        recipientPhone = resolved;
+    let recipientId = '';
+    if (selectedConversation.channel === 'messenger') {
+      recipientId = resolveMessengerRecipientId(selectedConversation, activeCustomer);
+    } else {
+      recipientId = selectedConversation.customerPhone || activeCustomer?.phone || '';
+      if (recipientId.replace(/[^\d]/g, '').length > 13) {
+        const resolved = await GatewayApiClient.resolvePhone(recipientId);
+        if (resolved && resolved !== recipientId) {
+          recipientId = resolved;
+        }
       }
     }
     const accountId = selectedConversation.channelAccountId || 'default';
@@ -446,20 +483,20 @@ export const InboxPage: React.FC = () => {
         try {
           await MessagesService.createMessage(newMessage);
 
-          if (selectedConversation.channel === 'whatsapp') {
+          if (selectedConversation.channel === 'whatsapp' || selectedConversation.channel === 'messenger') {
             const delivery = await channelManager.sendMessage(
               {
                 id: accountId,
-                type: 'whatsapp',
-                name: 'WhatsApp Account',
-                identifier: recipientPhone,
+                type: selectedConversation.channel,
+                name: selectedConversation.channel === 'messenger' ? 'Facebook Messenger' : 'WhatsApp Account',
+                identifier: selectedConversation.channel === 'messenger' ? accountId : recipientId,
                 status: 'connected',
                 isActive: true,
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
               },
               {
-                recipientId: recipientPhone,
+                recipientId,
                 content: caption,
                 mediaType: item.type,
                 mediaBase64: item.base64,
@@ -533,8 +570,8 @@ export const InboxPage: React.FC = () => {
     try {
       await MessagesService.createMessage(newMessage);
 
-      if (selectedConversation.channel === 'whatsapp') {
-        await dispatchWhatsAppText(newMessage.id, accountId, recipientPhone, currentInput);
+      if (selectedConversation.channel === 'whatsapp' || selectedConversation.channel === 'messenger') {
+        await dispatchChannelText(newMessage.id, selectedConversation, recipientId, currentInput);
       } else {
         setTimeout(() => {
           MessagesService.updateMessageStatus(newMessage.id, 'sent');
@@ -908,12 +945,27 @@ export const InboxPage: React.FC = () => {
             onClick={() => {
               setIsLoadingConversations(true);
               processGatewaySync();
+              if (MessengerService.hasLocalCredentials()) {
+                handleManualMessengerSync();
+              }
             }}
             title="مزامنة وتحديث فوري"
             className="p-1.5 text-slate-500 hover:text-slate-800 bg-white border border-slate-200 rounded-lg transition-colors cursor-pointer"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncingMessenger ? 'animate-spin text-blue-600' : ''}`} />
           </button>
+
+          {(MessengerService.hasLocalCredentials() || selectedChannel === 'messenger') && (
+            <button
+              onClick={handleManualMessengerSync}
+              disabled={isSyncingMessenger}
+              title="استيراد أحدث رسائل صفحة فيسبوك ماسنجر"
+              className="flex items-center gap-1 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg font-medium text-xs transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3 h-3 ${isSyncingMessenger ? 'animate-spin' : ''}`} />
+              <span>{isSyncingMessenger ? 'جارٍ الاستيراد...' : 'مزامنة ماسنجر'}</span>
+            </button>
+          )}
 
           <button
             onClick={() => setIsNewConvModalOpen(true)}
@@ -1643,14 +1695,23 @@ export const InboxPage: React.FC = () => {
                   </button>
                 </div>
                 <div className="flex items-center justify-between text-slate-600 bg-slate-50 p-2 rounded-lg border border-slate-100">
-                  <div className="flex items-center gap-2">
-                    <Phone className="w-3.5 h-3.5 text-slate-400" />
-                    <span dir="ltr" className="font-mono text-left font-semibold text-slate-800">
-                      {selectedConversation.customerPhone || 'غير مسجل'}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span dir="ltr" className="font-mono text-left font-semibold text-slate-800 truncate">
+                      {selectedConversation.channel === 'messenger'
+                        ? selectedConversation.customerPhone ||
+                          `PSID: ${resolveMessengerRecipientId(selectedConversation, activeCustomer) || 'غير متوفر'}`
+                        : selectedConversation.customerPhone || 'غير مسجل'}
                     </span>
                   </div>
-                  <span className="text-[10px] text-green-700 bg-green-100/70 px-1.5 py-0.5 rounded font-bold">
-                    واتساب
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                      selectedConversation.channel === 'messenger'
+                        ? 'text-blue-700 bg-blue-100/70'
+                        : 'text-green-700 bg-green-100/70'
+                    }`}
+                  >
+                    {selectedConversation.channel === 'messenger' ? 'ماسنجر' : 'واتساب'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-slate-600 px-1">

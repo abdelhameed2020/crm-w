@@ -3,13 +3,14 @@ import { Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { processGatewaySync } from '../services/channels/gatewaySyncWorker';
+import { MessengerService } from '../services/channels/messenger.service';
 import { SlaMonitorService } from '../services/assignment/SlaMonitorService';
 import { AutoAssignmentService } from '../services/assignment/AutoAssignmentService';
 
 export const AppLayout: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
-  // Global background services: Inbound WhatsApp Sync, SLA Escalation, and Waiting Queue Processing
+  // Global background services: Inbound WhatsApp Sync, Messenger Sync, SLA Escalation, and Waiting Queue Processing
   useEffect(() => {
     // 1. Process WhatsApp Gateway Sync periodically
     processGatewaySync();
@@ -17,7 +18,18 @@ export const AppLayout: React.FC = () => {
       processGatewaySync();
     }, 4000);
 
-    // 2. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 10 seconds)
+    // 2. Sync Facebook Messenger Inbox periodically when configured
+    const runMessengerSync = () => {
+      if (MessengerService.hasLocalCredentials()) {
+        MessengerService.syncPageInbox({ limitConversations: 15 }).catch((err) => {
+          console.warn('Background Messenger sync warning:', err);
+        });
+      }
+    };
+    runMessengerSync();
+    const messengerTimer = setInterval(runMessengerSync, 20000);
+
+    // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 10 seconds)
     const runSlaAndQueue = async () => {
       try {
         await SlaMonitorService.checkAndEscalateBreachedConversations();
@@ -32,6 +44,7 @@ export const AppLayout: React.FC = () => {
 
     return () => {
       clearInterval(syncTimer);
+      clearInterval(messengerTimer);
       clearInterval(slaTimer);
     };
   }, []);

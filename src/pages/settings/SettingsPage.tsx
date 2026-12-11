@@ -16,6 +16,8 @@ import {
   X,
   CheckCircle2,
   Sliders,
+  RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
@@ -25,6 +27,8 @@ import { useAuth } from '../../hooks/useAuth';
 import { Link } from 'react-router-dom';
 import { AutoAssignmentService, DEFAULT_ASSIGNMENT_SETTINGS } from '../../services/assignment/AutoAssignmentService';
 import type { AutoAssignmentSettings } from '../../types/settings.types';
+import { MessengerService } from '../../services/channels/messenger.service';
+import type { ChannelAccount } from '../../types/channel.types';
 import { InstallPwaButton } from '../../components/pwa/InstallPwaButton';
 
 type SettingsTab = 'channels' | 'company' | 'roles' | 'notifications' | 'auto_assignment';
@@ -45,18 +49,34 @@ export const SettingsPage: React.FC = () => {
   // Tab 1: Channel Modal Config
   const [activeConfigChannel, setActiveConfigChannel] = useState<string | null>(null);
   const [copiedEmbed, setCopiedEmbed] = useState(false);
-  const [channelConfigs, setChannelConfigs] = useState({
-    cloudWaPhoneId: '',
-    cloudWaWabaId: '',
-    cloudWaToken: '',
-    messengerPageId: '',
-    messengerToken: '',
-    instagramId: '',
-    instagramToken: '',
-    webChatTitle: 'محادثة مباشرة مع أولاد يحيى',
-    webChatColor: '#0284c7',
-    webChatWelcome: 'أهلاً بك! كيف يمكننا مساعدتك في تجهيزات كراسي وصالونات الحلاقة؟',
+  const [channelConfigs, setChannelConfigs] = useState(() => {
+    const defaults = {
+      cloudWaPhoneId: '',
+      cloudWaWabaId: '',
+      cloudWaToken: '',
+      messengerPageId: '',
+      messengerToken: '',
+      messengerPageName: '',
+      instagramId: '',
+      instagramToken: '',
+      webChatTitle: 'محادثة مباشرة مع أولاد يحيى',
+      webChatColor: '#0284c7',
+      webChatWelcome: 'أهلاً بك! كيف يمكننا مساعدتك في تجهيزات كراسي وصالونات الحلاقة؟',
+    };
+    try {
+      const saved = localStorage.getItem('omnicrm_channel_configs');
+      if (saved) return { ...defaults, ...JSON.parse(saved) };
+    } catch {
+      // Ignore parse error
+    }
+    return defaults;
   });
+
+  const [messengerChannel, setMessengerChannel] = useState<ChannelAccount | null>(null);
+  const [isConnectingMessenger, setIsConnectingMessenger] = useState(false);
+  const [messengerActionError, setMessengerActionError] = useState<string | null>(null);
+  const [messengerSyncSummary, setMessengerSyncSummary] = useState<string | null>(null);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
 
   // Tab 2: Company Profile
   const [companyData, setCompanyData] = useState({
@@ -87,6 +107,9 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     AutoAssignmentService.getSettings().then((s) => setAutoAssignmentSettings(s));
+    MessengerService.getChannelRecord().then((rec) => {
+      if (rec) setMessengerChannel(rec);
+    });
   }, []);
 
   const handleSaveAutoAssignment = async (e: React.FormEvent) => {
@@ -107,11 +130,65 @@ export const SettingsPage: React.FC = () => {
     setSaveSuccessMessage('تم حفظ تفضيلات التنبيهات والإشعارات بنجاح!');
   };
 
-  const handleSaveChannelConfig = (e: React.FormEvent) => {
+  const handleSaveChannelConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    setMessengerActionError(null);
+    setMessengerSyncSummary(null);
     localStorage.setItem('omnicrm_channel_configs', JSON.stringify(channelConfigs));
+
+    if (activeConfigChannel === 'messenger') {
+      setIsConnectingMessenger(true);
+      try {
+        const verified = await MessengerService.verifyAndConnectPage(
+          channelConfigs.messengerPageId,
+          channelConfigs.messengerToken
+        );
+        setChannelConfigs((prev: typeof channelConfigs) => ({
+          ...prev,
+          messengerPageId: verified.pageId,
+          messengerPageName: verified.pageName,
+        }));
+        const rec = await MessengerService.getChannelRecord();
+        if (rec) setMessengerChannel(rec);
+
+        const syncRes = await MessengerService.syncPageInbox({
+          pageId: verified.pageId,
+          accessToken: channelConfigs.messengerToken,
+        });
+
+        const msg = `تم ربط صفحة "${verified.pageName}" بنجاح واستيراد ${syncRes.importedConversations} محادثة جديدة (${syncRes.importedMessages} رسالة)!`;
+        setMessengerSyncSummary(msg);
+        setSaveSuccessMessage(msg);
+      } catch (err: unknown) {
+        setMessengerActionError(
+          err instanceof Error ? err.message : 'فشل التحقق أو استيراد محادثات الماسنجر'
+        );
+      } finally {
+        setIsConnectingMessenger(false);
+      }
+      return;
+    }
+
     setActiveConfigChannel(null);
     setSaveSuccessMessage('تم حفظ إعدادات القناة بنجاح!');
+  };
+
+  const handleManualMessengerSync = async () => {
+    setIsConnectingMessenger(true);
+    setMessengerActionError(null);
+    setMessengerSyncSummary(null);
+    try {
+      const syncRes = await MessengerService.syncPageInbox();
+      const msg = `تمت مزامنة الماسنجر: ${syncRes.importedConversations} محادثة جديدة و ${syncRes.importedMessages} رسالة محدثة.`;
+      setMessengerSyncSummary(msg);
+      setSaveSuccessMessage(msg);
+    } catch (err: unknown) {
+      setMessengerActionError(
+        err instanceof Error ? err.message : 'تعذر مزامنة محادثات الماسنجر'
+      );
+    } finally {
+      setIsConnectingMessenger(false);
+    }
   };
 
   const testNotificationSound = () => {
@@ -292,21 +369,42 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-start gap-3">
                       <ChannelIcon channel="messenger" className="w-10 h-10 mt-0.5" />
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <h4 className="text-xs font-bold text-slate-900">فيسبوك ماسنجر (Facebook Messenger)</h4>
-                          <Badge variant="neutral">جاهز للربط</Badge>
+                          {messengerChannel?.status === 'connected' || MessengerService.hasLocalCredentials() ? (
+                            <Badge variant="success">
+                              متصل{messengerChannel?.name ? `: ${messengerChannel.name}` : ''}
+                            </Badge>
+                          ) : (
+                            <Badge variant="neutral">جاهز للربط</Badge>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5">
-                          استقبال محادثات صفحة أولاد يحيى على فيسبوك مباشرة في الصندوق الموحد.
+                          استيراد محادثات صفحة أولاد يحيى على فيسبوك واستقبال الرسائل والرد عليها من الصندوق الموحد.
                         </p>
                       </div>
                     </div>
-                    <div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {MessengerService.hasLocalCredentials() && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!isAdmin || isConnectingMessenger}
+                          icon={<RefreshCw className={`w-3.5 h-3.5 ${isConnectingMessenger ? 'animate-spin' : ''}`} />}
+                          onClick={handleManualMessengerSync}
+                        >
+                          مزامنة الآن
+                        </Button>
+                      )}
                       <Button
                         variant="secondary"
                         size="sm"
                         disabled={!isAdmin}
-                        onClick={() => setActiveConfigChannel('messenger')}
+                        onClick={() => {
+                          setMessengerActionError(null);
+                          setMessengerSyncSummary(null);
+                          setActiveConfigChannel('messenger');
+                        }}
                       >
                         إعداد القناة
                       </Button>
@@ -953,11 +1051,25 @@ export const SettingsPage: React.FC = () => {
 
               {activeConfigChannel === 'messenger' && (
                 <>
+                  {messengerActionError && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-[11px] flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{messengerActionError}</span>
+                    </div>
+                  )}
+                  {messengerSyncSummary && (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-[11px] flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      <span>{messengerSyncSummary}</span>
+                    </div>
+                  )}
+
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Facebook Page ID</label>
                     <input
                       type="text"
                       dir="ltr"
+                      required
                       placeholder="معرف الصفحة على فيسبوك"
                       value={channelConfigs.messengerPageId}
                       onChange={(e) => setChannelConfigs({ ...channelConfigs, messengerPageId: e.target.value })}
@@ -969,11 +1081,43 @@ export const SettingsPage: React.FC = () => {
                     <input
                       type="password"
                       dir="ltr"
-                      placeholder="رمز الوصول الدائم للصفحة"
+                      required
+                      placeholder="رمز الوصول الدائم للصفحة (EAA...)"
                       value={channelConfigs.messengerToken}
                       onChange={(e) => setChannelConfigs({ ...channelConfigs, messengerToken: e.target.value })}
                       className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-brand-500 font-mono text-left"
                     />
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      تأكد من استخدام Page Access Token الخاص بالصفحة مع صلاحيات pages_messaging و pages_read_engagement.
+                    </p>
+                  </div>
+
+                  {/* Webhook Info for Real-Time Meta Delivery */}
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 mt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-700 text-[11px]">بيانات Webhook للاستقبال الفوري (Meta Webhooks):</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const webhookUrl = 'https://crm-awladyahia.vercel.app/api/webhooks/messenger';
+                          navigator.clipboard.writeText(webhookUrl);
+                          setCopiedWebhook(true);
+                          setTimeout(() => setCopiedWebhook(false), 2000);
+                        }}
+                        className="text-brand-600 hover:text-brand-700 font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedWebhook ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedWebhook ? 'تم نسخ الرابط' : 'نسخ رابط Webhook'}</span>
+                      </button>
+                    </div>
+                    <div className="text-[10px] space-y-1 text-slate-600" dir="ltr">
+                      <div className="bg-white px-2.5 py-1.5 rounded border border-slate-200 font-mono break-all">
+                        Callback URL: https://crm-awladyahia.vercel.app/api/webhooks/messenger
+                      </div>
+                      <div className="bg-white px-2.5 py-1.5 rounded border border-slate-200 font-mono">
+                        Verify Token: crm_meta_verify_token_2026
+                      </div>
+                    </div>
                   </div>
                 </>
               )}
@@ -1066,8 +1210,18 @@ export const SettingsPage: React.FC = () => {
                 <Button type="button" variant="outline" size="sm" onClick={() => setActiveConfigChannel(null)}>
                   إلغاء
                 </Button>
-                <Button type="submit" variant="primary" size="sm" icon={<Save className="w-3.5 h-3.5" />}>
-                  حفظ الإعدادات
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={isConnectingMessenger}
+                  icon={<Save className="w-3.5 h-3.5" />}
+                >
+                  {activeConfigChannel === 'messenger'
+                    ? isConnectingMessenger
+                      ? 'جارٍ الربط واستيراد المحادثات...'
+                      : 'حفظ واستيراد محادثات الصفحة'
+                    : 'حفظ الإعدادات'}
                 </Button>
               </div>
             </form>

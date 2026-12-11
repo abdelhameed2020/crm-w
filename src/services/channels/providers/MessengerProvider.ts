@@ -3,11 +3,12 @@ import type {
   ChannelType,
   ChannelAccount,
   ChannelMessagePayload,
-  ChannelDeliveryResult
+  ChannelDeliveryResult,
 } from '../../../types/channel.types';
+import { MessengerService } from '../messenger.service';
 
 /**
- * Facebook Messenger Provider Architecture Skeleton.
+ * Facebook Messenger Provider via Meta Graph API & Vercel Serverless Webhook.
  */
 export class MessengerProvider implements IChannelProvider {
   readonly channelType: ChannelType = 'messenger';
@@ -19,24 +20,31 @@ export class MessengerProvider implements IChannelProvider {
   }
 
   async checkHealth(account: ChannelAccount): Promise<{ isHealthy: boolean; details?: string }> {
+    const hasLocal = MessengerService.hasLocalCredentials();
+    const isConnected = account.status === 'connected' || hasLocal;
     return {
-      isHealthy: account.status === 'connected',
-      details: account.status === 'connected' ? 'Facebook Page connected' : 'Disconnected',
+      isHealthy: isConnected,
+      details: isConnected ? 'صفحة فيسبوك ماسنجر متصلة وجاهزة' : 'غير متصل - يرجى ربط الصفحة من الإعدادات',
     };
   }
 
   async sendMessage(
-    _account: ChannelAccount,
-    _payload: ChannelMessagePayload
+    account: ChannelAccount,
+    payload: ChannelMessagePayload
   ): Promise<ChannelDeliveryResult> {
-    return {
-      success: true,
-      externalMessageId: `mid_${Date.now()}_mock_contract`,
-      deliveredAt: Date.now(),
-    };
+    return MessengerService.sendOutboundMessage({
+      recipientId: payload.recipientId,
+      content: payload.content,
+      pageId: account.identifier,
+      mediaUrl: payload.mediaUrl,
+      mediaType: payload.mediaType,
+      mediaBase64: payload.mediaBase64,
+      fileName: payload.fileName,
+      mimeType: payload.mimeType,
+    });
   }
 
-  async parseWebhookPayload(_rawPayload: unknown): Promise<{
+  async parseWebhookPayload(rawPayload: unknown): Promise<{
     externalMessageId: string;
     senderIdentifier: string;
     senderName?: string;
@@ -45,6 +53,18 @@ export class MessengerProvider implements IChannelProvider {
     timestamp: number;
     rawMetadata?: Record<string, unknown>;
   } | null> {
-    return null;
+    const body = rawPayload as any;
+    const entry = body?.entry?.[0];
+    const event = entry?.messaging?.[0];
+    if (!event?.sender?.id || !event?.message) return null;
+
+    return {
+      externalMessageId: event.message.mid || `mid_${Date.now()}`,
+      senderIdentifier: String(event.sender.id),
+      content: event.message.text || '[مرفق من ماسنجر]',
+      messageType: event.message.attachments?.[0]?.type || 'text',
+      timestamp: Number(event.timestamp) || Date.now(),
+      rawMetadata: { pageId: entry.id },
+    };
   }
 }
