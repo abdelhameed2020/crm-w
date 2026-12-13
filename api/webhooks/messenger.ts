@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { getFirestoreDoc, upsertFirestoreDoc } from '../_lib/firestoreRest.js';
+import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
 
@@ -69,7 +70,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
 
-    const pageToken = process.env.META_MESSENGER_PAGE_ACCESS_TOKEN;
+    let pageToken = process.env.META_MESSENGER_PAGE_ACCESS_TOKEN;
+    if (pageToken) {
+      try {
+        const resolved = await resolveMessengerPage();
+        pageToken = resolved.pageAccessToken;
+      } catch {
+        // Fallback to raw env token
+      }
+    }
 
     if (body?.object === 'page' && Array.isArray(body?.entry)) {
       for (const entry of body.entry) {

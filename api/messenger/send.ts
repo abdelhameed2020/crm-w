@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { verifyFirebaseIdToken } from '../_lib/firestoreRest.js';
+import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
 
@@ -37,7 +38,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const { recipientId, content, mediaUrl, mediaType, mediaBase64, fileName, mimeType } = req.body || {};
+    const { recipientId, pageId: requestedPageId, content, mediaUrl, mediaType, mediaBase64, fileName, mimeType } = req.body || {};
     if (!recipientId || (!content && !mediaUrl && !mediaBase64)) {
       return res.status(400).json({
         success: false,
@@ -45,7 +46,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    const endpoint = `https://graph.facebook.com/${GRAPH_VERSION}/me/messages?access_token=${encodeURIComponent(pageAccessToken)}`;
+    const resolvedPage = await resolveMessengerPage(requestedPageId);
+    const endpoint = `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(resolvedPage.pageId)}/messages?access_token=${encodeURIComponent(resolvedPage.pageAccessToken)}`;
 
     if (mediaBase64) {
       const type =

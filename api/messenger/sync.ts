@@ -5,6 +5,7 @@ import {
   upsertFirestoreDoc,
   verifyFirebaseIdToken,
 } from '../_lib/firestoreRest.js';
+import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -45,30 +46,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     const limitConversations = Math.min(50, Math.max(1, Number(req.body?.limitConversations) || 25));
 
-    // Resolve Page ID and Page Name cleanly from Meta Graph API
-    let pageId = (process.env.META_MESSENGER_PAGE_ID || '').trim();
-    let pageName = 'صفحة فيسبوك';
-
-    try {
-      const meTarget = pageId ? encodeURIComponent(pageId) : 'me';
-      const meRes = await fetch(
-        `${GRAPH_BASE}/${meTarget}?fields=id,name&access_token=${encodeURIComponent(pageAccessToken)}`
-      );
-      const meData: any = await meRes.json();
-      if (meRes.ok && meData?.id) {
-        pageId = String(meData.id);
-        if (meData.name) pageName = String(meData.name);
-      }
-    } catch {
-      // Proceed with env pageId
-    }
-
-    if (!pageId) {
-      return res.status(503).json({
-        success: false,
-        error: 'META_MESSENGER_PAGE_ID is not configured and could not be resolved from token',
-      });
-    }
+    // Resolve Page ID, Page Name, and dedicated Page Access Token (works with System User or Page token)
+    const resolvedPage = await resolveMessengerPage();
+    const pageId = resolvedPage.pageId;
+    const pageName = resolvedPage.pageName;
+    const effectivePageToken = resolvedPage.pageAccessToken;
 
     const richFields = [
       'id',
@@ -85,7 +67,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     ].join(',');
 
     const buildUrl = (fields: string) =>
-      `${GRAPH_BASE}/${encodeURIComponent(pageId)}/conversations?platform=messenger&fields=${encodeURIComponent(fields)}&limit=${limitConversations}&access_token=${encodeURIComponent(pageAccessToken)}`;
+      `${GRAPH_BASE}/${encodeURIComponent(pageId)}/conversations?platform=messenger&fields=${encodeURIComponent(fields)}&limit=${limitConversations}&access_token=${encodeURIComponent(effectivePageToken)}`;
 
     let graphRes = await fetch(buildUrl(richFields));
     let graphData: any = await graphRes.json();
