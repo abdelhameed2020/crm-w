@@ -13,6 +13,37 @@ interface VercelResponse extends ServerResponse {
   json(data: unknown): void;
 }
 
+function isThreadControlError(errData: any): boolean {
+  const err = errData?.error;
+  if (!err) return false;
+  const subcode = Number(err.error_subcode);
+  if (subcode === 2018065 || subcode === 2018109) return true;
+  const msg = String(err.message || '');
+  return Number(err.code) === 10 && /controlling this thread|يتحكم حالياً|thread control|handover/i.test(msg);
+}
+
+async function tryTakeThreadControl(
+  pageId: string,
+  pageAccessToken: string,
+  recipientId: string
+): Promise<boolean> {
+  try {
+    const url = `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(pageId)}/take_thread_control?access_token=${encodeURIComponent(pageAccessToken)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientId },
+        metadata: 'Human agent reply from OmniCRM',
+      }),
+    });
+    const data: any = await res.json();
+    return res.ok && !data.error;
+  } catch {
+    return false;
+  }
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
@@ -58,26 +89,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const buffer = Buffer.from(clean, 'base64');
       const blob = new Blob([buffer], { type: mimeType || 'application/octet-stream' });
 
-      const formData = new FormData();
-      formData.append('recipient', JSON.stringify({ id: recipientId }));
-      formData.append('messaging_type', 'RESPONSE');
-      formData.append(
-        'message',
-        JSON.stringify({
-          attachment: {
-            type,
-            payload: { is_reusable: true },
-          },
-        })
-      );
-      formData.append('filedata', blob, fileName || 'attachment');
+      const buildFormData = () => {
+        const formData = new FormData();
+        formData.append('recipient', JSON.stringify({ id: recipientId }));
+        formData.append('messaging_type', 'RESPONSE');
+        formData.append(
+          'message',
+          JSON.stringify({
+            attachment: {
+              type,
+              payload: { is_reusable: true },
+            },
+          })
+        );
+        formData.append('filedata', blob, fileName || 'attachment');
+        return formData;
+      };
 
-      const uploadRes = await fetch(endpoint, { method: 'POST', body: formData });
-      const uploadData: any = await uploadRes.json();
+      let uploadRes = await fetch(endpoint, { method: 'POST', body: buildFormData() });
+      let uploadData: any = await uploadRes.json();
+
+      if ((!uploadRes.ok || uploadData.error) && isThreadControlError(uploadData)) {
+        const tookControl = await tryTakeThreadControl(
+          resolvedPage.pageId,
+          resolvedPage.pageAccessToken,
+          recipientId
+        );
+        if (tookControl) {
+          uploadRes = await fetch(endpoint, { method: 'POST', body: buildFormData() });
+          uploadData = await uploadRes.json();
+        }
+      }
+
       if (!uploadRes.ok || uploadData.error) {
+        const errMsg = isThreadControlError(uploadData)
+          ? 'تطبيق آخر (مثل وكيل الذكاء الاصطناعي Business AI أو Page Inbox) يتحكم حالياً في المحادثة. من إعدادات صفحة فيسبوك ← المراسلة المتقدمة (Advanced Messaging) ← Handover Protocol، اجعل تطبيق الـ CRM هو المستلم الأساسي (Primary Receiver) أو أوقف وكيل الذكاء الاصطناعي للمحادثة.'
+          : uploadData?.error?.message || 'Messenger attachment send failed';
         return res.status(uploadRes.status || 400).json({
           success: false,
-          error: uploadData?.error?.message || 'Messenger attachment send failed',
+          error: errMsg,
         });
       }
 
@@ -113,21 +163,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           }
         : { text: content };
 
-    const metaRes = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        recipient: { id: recipientId },
-        messaging_type: 'RESPONSE',
-        message: messagePayload,
-      }),
-    });
+    const sendJsonMessage = () =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipient: { id: recipientId },
+          messaging_type: 'RESPONSE',
+          message: messagePayload,
+        }),
+      });
 
-    const metaData: any = await metaRes.json();
+    let metaRes = await sendJsonMessage();
+    let metaData: any = await metaRes.json();
+
+    if ((!metaRes.ok || metaData.error) && isThreadControlError(metaData)) {
+      const tookControl = await tryTakeThreadControl(
+        resolvedPage.pageId,
+        resolvedPage.pageAccessToken,
+        recipientId
+      );
+      if (tookControl) {
+        metaRes = await sendJsonMessage();
+        metaData = await metaRes.json();
+      }
+    }
+
     if (!metaRes.ok || metaData.error) {
+      const errMsg = isThreadControlError(metaData)
+        ? 'تطبيق آخر (مثل وكيل الذكاء الاصطناعي Business AI أو Page Inbox) يتحكم حالياً في المحادثة. من إعدادات صفحة فيسبوك ← المراسلة المتقدمة (Advanced Messaging) ← Handover Protocol، اجعل تطبيق الـ CRM هو المستلم الأساسي (Primary Receiver) أو أوقف وكيل الذكاء الاصطناعي للمحادثة.'
+        : metaData?.error?.message || 'Messenger Graph API send failed';
       return res.status(metaRes.status || 400).json({
         success: false,
-        error: metaData?.error?.message || 'Messenger Graph API send failed',
+        error: errMsg,
       });
     }
 
