@@ -1,5 +1,6 @@
 import {
   where,
+  orderBy,
   limit,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -9,25 +10,55 @@ import type { Message, MessageStatus } from '../../types/message.types';
 
 export class MessagesService {
   /**
-   * Subscribe in real-time to messages belonging to a conversation
+   * Subscribe in real-time to messages belonging to a conversation.
+   * Queries newest messages first and sorts ascending for display, with safe fallback if index is missing.
    */
   static subscribeToMessages(
     conversationId: string,
     callback: (messages: Message[]) => void,
     onError?: (error: Error) => void
   ): Unsubscribe {
-    return FirestoreService.subscribe<Message>(
-      COLLECTIONS.MESSAGES,
-      [
-        where('conversationId', '==', conversationId),
-        limit(150),
-      ],
-      (items) => {
-        const sorted = [...items].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-        callback(sorted);
-      },
-      onError
-    );
+    const handleItems = (items: Message[]) => {
+      const sorted = [...items].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      callback(sorted);
+    };
+
+    let activeUnsub: Unsubscribe = () => {};
+    let hasFallenBack = false;
+
+    const start = (ordered: boolean) => {
+      const constraints = ordered
+        ? [where('conversationId', '==', conversationId), orderBy('timestamp', 'desc'), limit(200)]
+        : [where('conversationId', '==', conversationId), limit(300)];
+
+      activeUnsub = FirestoreService.subscribe<Message>(
+        COLLECTIONS.MESSAGES,
+        constraints,
+        handleItems,
+        (err) => {
+          const code = (err as any)?.code || '';
+          const msg = err?.message || '';
+          const isIndexError =
+            code === 'failed-precondition' ||
+            msg.toLowerCase().includes('index') ||
+            msg.toLowerCase().includes('failed-precondition');
+
+          if (ordered && isIndexError && !hasFallenBack) {
+            hasFallenBack = true;
+            activeUnsub();
+            start(false);
+            return;
+          }
+          if (onError) onError(err);
+        }
+      );
+    };
+
+    start(true);
+
+    return () => {
+      activeUnsub();
+    };
   }
 
   /**

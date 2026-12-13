@@ -11,15 +11,35 @@ let cachedToken: { token: string; expiresAt: number } | null = null;
 function parseServiceAccount(): ServiceAccount | null {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
   if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed.project_id && parsed.client_email && parsed.private_key) {
-      return parsed as ServiceAccount;
+  const trimmed = raw.trim();
+  const candidates = [trimmed];
+
+  // Also support Base64-encoded service account JSON (common in Vercel env vars)
+  if (!trimmed.startsWith('{')) {
+    try {
+      candidates.push(Buffer.from(trimmed, 'base64').toString('utf8'));
+    } catch {
+      // Ignore base64 decode failure
     }
-  } catch {
-    // Invalid JSON
   }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed.project_id && parsed.client_email && parsed.private_key) {
+        return parsed as ServiceAccount;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  console.error('[FirestoreRest] FIREBASE_SERVICE_ACCOUNT_KEY is set but could not be parsed as valid Service Account JSON.');
   return null;
+}
+
+export function hasServiceAccountConfig(): boolean {
+  return parseServiceAccount() !== null;
 }
 
 function base64UrlEncode(input: Buffer | string): string {
@@ -142,7 +162,10 @@ export async function upsertFirestoreDoc(
   payload: Record<string, unknown>
 ): Promise<boolean> {
   const sa = parseServiceAccount();
-  if (!sa) return false;
+  if (!sa) {
+    console.error(`[FirestoreRest] Cannot upsert ${collection}/${docId}: FIREBASE_SERVICE_ACCOUNT_KEY is missing or invalid.`);
+    return false;
+  }
   const token = await getGoogleAccessToken(sa);
 
   const fields: Record<string, any> = {};
@@ -166,7 +189,13 @@ export async function upsertFirestoreDoc(
     body: JSON.stringify({ fields }),
   });
 
-  return res.ok;
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error(`[FirestoreRest] PATCH ${collection}/${docId} failed (${res.status}):`, errText);
+    return false;
+  }
+
+  return true;
 }
 
 export async function verifyFirebaseIdToken(idToken: string): Promise<boolean> {

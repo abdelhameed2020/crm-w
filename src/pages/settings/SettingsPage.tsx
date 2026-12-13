@@ -143,17 +143,19 @@ export const SettingsPage: React.FC = () => {
           channelConfigs.messengerPageId,
           channelConfigs.messengerToken
         );
+        const resolvedToken = MessengerService.getStoredConfig().accessToken || channelConfigs.messengerToken;
         setChannelConfigs((prev: typeof channelConfigs) => ({
           ...prev,
           messengerPageId: verified.pageId,
           messengerPageName: verified.pageName,
+          messengerToken: resolvedToken,
         }));
         const rec = await MessengerService.getChannelRecord();
         if (rec) setMessengerChannel(rec);
 
         const syncRes = await MessengerService.syncPageInbox({
           pageId: verified.pageId,
-          accessToken: channelConfigs.messengerToken,
+          accessToken: resolvedToken,
         });
 
         const msg = `تم ربط صفحة "${verified.pageName}" بنجاح واستيراد ${syncRes.importedConversations} محادثة جديدة (${syncRes.importedMessages} رسالة)!`;
@@ -179,7 +181,10 @@ export const SettingsPage: React.FC = () => {
     setMessengerSyncSummary(null);
     try {
       const syncRes = await MessengerService.syncPageInbox();
-      const msg = `تمت مزامنة الماسنجر: ${syncRes.importedConversations} محادثة جديدة و ${syncRes.importedMessages} رسالة محدثة.`;
+      const msg =
+        syncRes.importedConversations > 0 || syncRes.importedMessages > 0
+          ? `تمت مزامنة الماسنجر: ${syncRes.importedConversations} محادثة جديدة و ${syncRes.importedMessages} رسالة جديدة (تم فحص ${syncRes.totalThreadsChecked} محادثة).`
+          : `تم فحص صفحة الماسنجر (${syncRes.totalThreadsChecked} محادثة) — جميع الرسائل محدّثة بالفعل.`;
       setMessengerSyncSummary(msg);
       setSaveSuccessMessage(msg);
     } catch (err: unknown) {
@@ -385,7 +390,7 @@ export const SettingsPage: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {MessengerService.hasLocalCredentials() && (
+                      {(MessengerService.hasLocalCredentials() || messengerChannel?.status === 'connected') && (
                         <Button
                           variant="outline"
                           size="sm"
@@ -410,6 +415,22 @@ export const SettingsPage: React.FC = () => {
                       </Button>
                     </div>
                   </div>
+                  {(messengerActionError || messengerSyncSummary) && !activeConfigChannel && (
+                    <div
+                      className={`p-3 rounded-xl text-[11px] flex items-start gap-2 ${
+                        messengerActionError
+                          ? 'bg-red-50 border border-red-200 text-red-700'
+                          : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      }`}
+                    >
+                      {messengerActionError ? (
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      )}
+                      <span>{messengerActionError || messengerSyncSummary}</span>
+                    </div>
+                  )}
 
                   {/* Instagram Direct */}
                   <div className="pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1065,12 +1086,13 @@ export const SettingsPage: React.FC = () => {
                   )}
 
                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1">Facebook Page ID</label>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Facebook Page ID <span className="text-slate-400 font-normal">(اختياري — يُكتشف تلقائياً من الرمز)</span>
+                    </label>
                     <input
                       type="text"
                       dir="ltr"
-                      required
-                      placeholder="معرف الصفحة على فيسبوك"
+                      placeholder="معرف الصفحة أو اتركه فارغاً للاكتشاف التلقائي"
                       value={channelConfigs.messengerPageId}
                       onChange={(e) => setChannelConfigs({ ...channelConfigs, messengerPageId: e.target.value })}
                       className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-brand-500 font-mono text-left"
@@ -1087,8 +1109,11 @@ export const SettingsPage: React.FC = () => {
                       onChange={(e) => setChannelConfigs({ ...channelConfigs, messengerToken: e.target.value })}
                       className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-brand-500 font-mono text-left"
                     />
-                    <p className="text-[10px] text-slate-400 mt-1">
-                      تأكد من استخدام Page Access Token الخاص بالصفحة مع صلاحيات pages_messaging و pages_read_engagement.
+                    <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
+                      لتجنب انتهاء الرمز كل ساعتين: أنشئ <strong>System User</strong> من{' '}
+                      <span dir="ltr" className="font-mono">Meta Business Settings → Users → System Users</span>،
+                      عيّن له الصفحة والتطبيق، ثم أنشئ Token بصلاحية <strong>Never</strong> مع صلاحيات{' '}
+                      <span dir="ltr" className="font-mono">pages_messaging, pages_read_engagement, pages_manage_metadata</span>.
                     </p>
                   </div>
 

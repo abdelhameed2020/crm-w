@@ -60,29 +60,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
 
-    const body = req.body;
+    let body = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        return res.status(400).send('Bad Request: Invalid JSON body');
+      }
+    }
+
     const pageToken = process.env.META_MESSENGER_PAGE_ACCESS_TOKEN;
 
     if (body?.object === 'page' && Array.isArray(body?.entry)) {
       for (const entry of body.entry) {
         const pageId = String(entry.id || process.env.META_MESSENGER_PAGE_ID || 'default');
-        const messagingEvents = Array.isArray(entry.messaging) ? entry.messaging : [];
+        const messagingEvents = [
+          ...(Array.isArray(entry.messaging) ? entry.messaging : []),
+          ...(Array.isArray(entry.standby) ? entry.standby : []),
+        ];
 
         for (const event of messagingEvents) {
           // Skip echo messages sent by our own page
           if (event.message?.is_echo) continue;
-          if (!event.sender?.id || !event.message) continue;
+          if (!event.sender?.id) continue;
+          if (!event.message && !event.postback) continue;
 
           const psid = String(event.sender.id);
+          if (psid === pageId) continue;
+
           const timestamp = Number(event.timestamp) || Date.now();
-          const mid = String(event.message.mid || `mid_${timestamp}`);
+          const mid = String(event.message?.mid || event.postback?.mid || `mid_${timestamp}`);
           const sanitizedMid = mid.replace(/[^a-zA-Z0-9_-]/g, '_');
 
           const customerId = `cust_fb_${psid}`;
           const convId = `conv_fb_${psid}`;
           const msgId = `msg_fb_${sanitizedMid}`;
 
-          const attachments = Array.isArray(event.message.attachments)
+          const attachments = Array.isArray(event.message?.attachments)
             ? event.message.attachments
             : [];
           const firstAtt = attachments[0];
@@ -96,7 +110,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               : 'text';
           const mediaUrl = firstAtt?.payload?.url || '';
           const content =
-            event.message.text ||
+            event.message?.text ||
+            event.postback?.title ||
+            event.postback?.payload ||
             (messageType === 'image'
               ? '[صورة]'
               : messageType === 'video'
@@ -113,7 +129,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               `عميل ماسنجر (${psid.slice(-4)})`;
 
             if (!existingCustomer) {
-              await upsertFirestoreDoc('customers', customerId, {
+              const custOk = await upsertFirestoreDoc('customers', customerId, {
                 id: customerId,
                 name: senderName,
                 leadStatus: 'new',
@@ -127,10 +143,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 updatedAt: timestamp,
                 lastContactedAt: timestamp,
               });
+              if (!custOk) {
+                console.error('[MessengerWebhook] Failed to upsert customer:', customerId);
+              }
             }
 
             const existingConv = await getFirestoreDoc('conversations', convId);
-            await upsertFirestoreDoc('conversations', convId, {
+            const convOk = await upsertFirestoreDoc('conversations', convId, {
               id: convId,
               customerId,
               customerName: senderName,
@@ -143,6 +162,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               lastMessageTimestamp: timestamp,
               lastMessageSenderType: 'customer',
               tags: existingConv?.tags || ['messenger'],
+              ...(!existingConv ? { queueStatus: 'waiting_for_agent' } : {}),
               metadata: {
                 ...(existingConv?.metadata || {}),
                 messengerPsid: psid,
@@ -151,8 +171,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               createdAt: existingConv?.createdAt || timestamp,
               updatedAt: timestamp,
             });
+            if (!convOk) {
+              console.error('[MessengerWebhook] Failed to upsert conversation:', convId);
+            }
 
-            await upsertFirestoreDoc('messages', msgId, {
+            const msgOk = await upsertFirestoreDoc('messages', msgId, {
               id: msgId,
               conversationId: convId,
               customerId,
@@ -172,6 +195,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               timestamp,
               externalMessageId: mid,
             });
+            if (!msgOk) {
+              console.error('[MessengerWebhook] Failed to upsert message:', msgId);
+            }
           } catch (persistErr) {
             console.error('[MessengerWebhook] Firestore sync error:', persistErr);
           }

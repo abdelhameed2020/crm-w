@@ -85,6 +85,10 @@ export const InboxPage: React.FC = () => {
   const [sendError, setSendError] = useState<string | null>(null);
   const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
   const [isSyncingMessenger, setIsSyncingMessenger] = useState(false);
+  const [messengerSyncNotice, setMessengerSyncNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Helper to resolve employee name cleanly
   const getEmployeeSenderName = (msg: Message) => {
@@ -308,14 +312,38 @@ export const InboxPage: React.FC = () => {
     return '';
   };
 
+  // Trigger Messenger sync on mount and whenever switching to Messenger tab — surface token/permission errors visibly
+  useEffect(() => {
+    if (selectedChannel === 'messenger' || MessengerService.hasLocalCredentials()) {
+      MessengerService.syncPageInbox({
+        limitConversations: 20,
+        silentIfUnconfigured: true,
+      }).catch((err) => {
+        const errMsg = err instanceof Error ? err.message : 'تعذر مزامنة محادثات فيسبوك ماسنجر';
+        console.warn('Messenger sync error:', err);
+        setMessengerSyncNotice({ type: 'error', message: `مشكلة مزامنة ماسنجر: ${errMsg}` });
+      });
+    }
+  }, [selectedChannel]);
+
   const handleManualMessengerSync = async () => {
     if (isSyncingMessenger) return;
     setIsSyncingMessenger(true);
     setSendError(null);
+    setMessengerSyncNotice(null);
     try {
-      await MessengerService.syncPageInbox();
+      const result = await MessengerService.syncPageInbox();
+      if (!result.skipped) {
+        const msg =
+          result.importedConversations > 0 || result.importedMessages > 0
+            ? `تمت مزامنة ماسنجر: ${result.importedConversations} محادثة جديدة و ${result.importedMessages} رسالة جديدة.`
+            : `تم فحص ماسنجر (${result.totalThreadsChecked} محادثة) — جميع الرسائل محدّثة بالفعل.`;
+        setMessengerSyncNotice({ type: 'success', message: msg });
+      }
     } catch (err: unknown) {
-      setSendError(err instanceof Error ? err.message : 'تعذر مزامنة محادثات فيسبوك ماسنجر');
+      const errMsg = err instanceof Error ? err.message : 'تعذر مزامنة محادثات فيسبوك ماسنجر';
+      setSendError(errMsg);
+      setMessengerSyncNotice({ type: 'error', message: errMsg });
     } finally {
       setIsSyncingMessenger(false);
     }
@@ -943,11 +971,8 @@ export const InboxPage: React.FC = () => {
 
           <button
             onClick={() => {
-              setIsLoadingConversations(true);
               processGatewaySync();
-              if (MessengerService.hasLocalCredentials()) {
-                handleManualMessengerSync();
-              }
+              handleManualMessengerSync();
             }}
             title="مزامنة وتحديث فوري"
             className="p-1.5 text-slate-500 hover:text-slate-800 bg-white border border-slate-200 rounded-lg transition-colors cursor-pointer"
@@ -986,6 +1011,35 @@ export const InboxPage: React.FC = () => {
           >
             إعادة المحاولة
           </button>
+        </div>
+      )}
+
+      {messengerSyncNotice && (
+        <div
+          className={`border-b px-4 py-2 text-xs flex items-center justify-between gap-2 ${
+            messengerSyncNotice.type === 'error'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
+          <span>{messengerSyncNotice.message}</span>
+          <div className="flex items-center gap-3 shrink-0">
+            {messengerSyncNotice.type === 'error' && (
+              <a
+                href="/settings"
+                className="underline font-bold hover:opacity-80"
+              >
+                إعدادات ماسنجر
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setMessengerSyncNotice(null)}
+              className="font-bold opacity-70 hover:opacity-100 cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 

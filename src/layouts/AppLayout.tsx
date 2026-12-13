@@ -18,13 +18,14 @@ export const AppLayout: React.FC = () => {
       processGatewaySync();
     }, 4000);
 
-    // 2. Sync Facebook Messenger Inbox periodically when configured
+    // 2. Sync Facebook Messenger Inbox periodically (works via Vercel server API or local browser credentials)
     const runMessengerSync = () => {
-      if (MessengerService.hasLocalCredentials()) {
-        MessengerService.syncPageInbox({ limitConversations: 15 }).catch((err) => {
-          console.warn('Background Messenger sync warning:', err);
-        });
-      }
+      MessengerService.syncPageInbox({
+        limitConversations: 15,
+        silentIfUnconfigured: true,
+      }).catch((err) => {
+        console.warn('Background Messenger sync warning:', err);
+      });
     };
     runMessengerSync();
     const messengerTimer = setInterval(runMessengerSync, 20000);
