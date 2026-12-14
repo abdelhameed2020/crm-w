@@ -28,6 +28,7 @@ import { Link } from 'react-router-dom';
 import { AutoAssignmentService, DEFAULT_ASSIGNMENT_SETTINGS } from '../../services/assignment/AutoAssignmentService';
 import type { AutoAssignmentSettings } from '../../types/settings.types';
 import { MessengerService } from '../../services/channels/messenger.service';
+import { WapilotService } from '../../services/channels/wapilot.service';
 import type { ChannelAccount } from '../../types/channel.types';
 import { InstallPwaButton } from '../../components/pwa/InstallPwaButton';
 
@@ -54,6 +55,11 @@ export const SettingsPage: React.FC = () => {
       cloudWaPhoneId: '',
       cloudWaWabaId: '',
       cloudWaToken: '',
+      wapilotToken: '',
+      wapilotInstanceId: '',
+      wapilotInstanceName: '',
+      wapilotPhone: '',
+      wapilotDefaultEnabled: true,
       messengerPageId: '',
       messengerToken: '',
       messengerPageName: '',
@@ -77,6 +83,12 @@ export const SettingsPage: React.FC = () => {
   const [messengerActionError, setMessengerActionError] = useState<string | null>(null);
   const [messengerSyncSummary, setMessengerSyncSummary] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+
+  const [wapilotChannel, setWapilotChannel] = useState<ChannelAccount | null>(null);
+  const [isConnectingWapilot, setIsConnectingWapilot] = useState(false);
+  const [wapilotActionError, setWapilotActionError] = useState<string | null>(null);
+  const [wapilotSummary, setWapilotSummary] = useState<string | null>(null);
+  const [copiedWapilotWebhook, setCopiedWapilotWebhook] = useState(false);
 
   // Tab 2: Company Profile
   const [companyData, setCompanyData] = useState({
@@ -110,6 +122,9 @@ export const SettingsPage: React.FC = () => {
     MessengerService.getChannelRecord().then((rec) => {
       if (rec) setMessengerChannel(rec);
     });
+    WapilotService.getChannelRecord().then((rec) => {
+      if (rec) setWapilotChannel(rec);
+    });
   }, []);
 
   const handleSaveAutoAssignment = async (e: React.FormEvent) => {
@@ -135,6 +150,38 @@ export const SettingsPage: React.FC = () => {
     setMessengerActionError(null);
     setMessengerSyncSummary(null);
     localStorage.setItem('omnicrm_channel_configs', JSON.stringify(channelConfigs));
+
+    if (activeConfigChannel === 'wapilot') {
+      setWapilotActionError(null);
+      setWapilotSummary(null);
+      setIsConnectingWapilot(true);
+      try {
+        const verified = await WapilotService.verifyAndConnect(
+          channelConfigs.wapilotToken,
+          channelConfigs.wapilotInstanceId,
+          channelConfigs.wapilotDefaultEnabled !== false
+        );
+        const inst = verified.selectedInstance;
+        setChannelConfigs((prev: typeof channelConfigs) => ({
+          ...prev,
+          wapilotInstanceId: inst.instanceId,
+          wapilotInstanceName: inst.name || inst.instanceId,
+          wapilotPhone: inst.phone || '',
+        }));
+        const rec = await WapilotService.getChannelRecord();
+        if (rec) setWapilotChannel(rec);
+        const msg = `تم ربط WAPilot بنجاح! الجلسة المكتشفة: ${inst.instanceId}${inst.phone ? ` (${inst.phone})` : ''}`;
+        setWapilotSummary(msg);
+        setSaveSuccessMessage(msg);
+      } catch (err: unknown) {
+        setWapilotActionError(
+          err instanceof Error ? err.message : 'فشل التحقق من WAPilot API'
+        );
+      } finally {
+        setIsConnectingWapilot(false);
+      }
+      return;
+    }
 
     if (activeConfigChannel === 'messenger') {
       setIsConnectingMessenger(true);
@@ -340,6 +387,42 @@ export const SettingsPage: React.FC = () => {
                           إدارة جلسة الواتساب
                         </Button>
                       </Link>
+                    </div>
+                  </div>
+
+                  {/* WAPilot WhatsApp API v2 */}
+                  <div className="pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <ChannelIcon channel="whatsapp" className="w-10 h-10 mt-0.5" />
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-xs font-bold text-slate-900">واتساب عبر منصة WAPilot (API v2)</h4>
+                          {wapilotChannel?.status === 'connected' || WapilotService.hasLocalCredentials() ? (
+                            <Badge variant="success">
+                              متصل{channelConfigs.wapilotInstanceId ? `: ${channelConfigs.wapilotInstanceId}` : ''}
+                            </Badge>
+                          ) : (
+                            <Badge variant="neutral">جاهز للربط</Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          ربط مباشر مع حسابك على wapilot.net لإرسال واستقبال رسائل واتساب سحابياً عبر API v2 و Webhook بدون خادم محلي.
+                        </p>
+                      </div>
+                    </div>
+                    <div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!isAdmin}
+                        onClick={() => {
+                          setWapilotActionError(null);
+                          setWapilotSummary(null);
+                          setActiveConfigChannel('wapilot');
+                        }}
+                      >
+                        إعداد WAPilot
+                      </Button>
                     </div>
                   </div>
 
@@ -1003,7 +1086,7 @@ export const SettingsPage: React.FC = () => {
               <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
                 <ChannelIcon
                   channel={
-                    activeConfigChannel === 'cloud_wa'
+                    activeConfigChannel === 'cloud_wa' || activeConfigChannel === 'wapilot'
                       ? 'whatsapp'
                       : activeConfigChannel === 'messenger'
                       ? 'messenger'
@@ -1016,6 +1099,8 @@ export const SettingsPage: React.FC = () => {
                 <span>
                   {activeConfigChannel === 'cloud_wa'
                     ? 'إعداد WhatsApp Cloud API الرسمي'
+                    : activeConfigChannel === 'wapilot'
+                    ? 'ربط واتساب عبر WAPilot API v2'
                     : activeConfigChannel === 'messenger'
                     ? 'إعداد فيسبوك ماسنجر'
                     : activeConfigChannel === 'instagram'
@@ -1032,6 +1117,98 @@ export const SettingsPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveChannelConfig} className="p-5 space-y-3.5 text-xs">
+              {activeConfigChannel === 'wapilot' && (
+                <>
+                  {wapilotActionError && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-[11px] flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{wapilotActionError}</span>
+                    </div>
+                  )}
+                  {wapilotSummary && (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-[11px] flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      <span>{wapilotSummary}</span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      WAPilot API Token <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      required
+                      placeholder="انسخ الـ Token من app.wapilot.net → API Tokens"
+                      value={channelConfigs.wapilotToken}
+                      onChange={(e) => setChannelConfigs({ ...channelConfigs, wapilotToken: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-brand-500 font-mono text-left"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Instance Unique Name <span className="text-slate-400 font-normal">(اختياري — يُكتشف تلقائياً)</span>
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      placeholder="مثال: instance12345 (اتركه فارغاً للاكتشاف التلقائي)"
+                      value={channelConfigs.wapilotInstanceId}
+                      onChange={(e) => setChannelConfigs({ ...channelConfigs, wapilotInstanceId: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-brand-500 font-mono text-left"
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      يستخدم النظام <span dir="ltr" className="font-mono">GET /api/v2/instances</span> لاكتشاف{' '}
+                      <span dir="ltr" className="font-mono">instance_uniquename</span> تلقائياً من حسابك.
+                    </p>
+                  </div>
+
+                  <label className="flex items-center gap-2.5 p-2.5 bg-emerald-50/70 border border-emerald-200/80 rounded-xl cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={channelConfigs.wapilotDefaultEnabled !== false}
+                      onChange={(e) =>
+                        setChannelConfigs({ ...channelConfigs, wapilotDefaultEnabled: e.target.checked })
+                      }
+                      className="w-4 h-4 text-emerald-600 rounded"
+                    />
+                    <span className="text-[11px] font-semibold text-emerald-900">
+                      استخدام WAPilot لإرسال رسائل واتساب من صندوق المحادثات مباشرة
+                    </span>
+                  </label>
+
+                  {/* Webhook URL for WAPilot Dashboard */}
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 mt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-700 text-[11px]">رابط الـ Webhook للاستقبال الفوري (ضعه في WAPilot):</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const webhookUrl = 'https://crm-awladyahia.vercel.app/api/webhooks/wapilot';
+                          navigator.clipboard.writeText(webhookUrl);
+                          setCopiedWapilotWebhook(true);
+                          setTimeout(() => setCopiedWapilotWebhook(false), 2000);
+                        }}
+                        className="text-brand-600 hover:text-brand-700 font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedWapilotWebhook ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedWapilotWebhook ? 'تم النسخ' : 'نسخ رابط Webhook'}</span>
+                      </button>
+                    </div>
+                    <div className="text-[10px] space-y-1 text-slate-600" dir="ltr">
+                      <div className="bg-white px-2.5 py-1.5 rounded border border-slate-200 font-mono break-all">
+                        https://crm-awladyahia.vercel.app/api/webhooks/wapilot
+                      </div>
+                      <p className="text-slate-500 text-right" dir="rtl">
+                        فعّل أحداث <span dir="ltr" className="font-mono">message</span> (أو <span dir="ltr" className="font-mono">message.any</span>) في إعدادات Webhooks داخل لوحة WAPilot.
+                      </p>
+                    </div>
+                  </div>
+                </>
+              )}
+
               {activeConfigChannel === 'cloud_wa' && (
                 <>
                   <div>
@@ -1239,13 +1416,17 @@ export const SettingsPage: React.FC = () => {
                   type="submit"
                   variant="primary"
                   size="sm"
-                  disabled={isConnectingMessenger}
+                  disabled={isConnectingMessenger || isConnectingWapilot}
                   icon={<Save className="w-3.5 h-3.5" />}
                 >
                   {activeConfigChannel === 'messenger'
                     ? isConnectingMessenger
                       ? 'جارٍ الربط واستيراد المحادثات...'
                       : 'حفظ واستيراد محادثات الصفحة'
+                    : activeConfigChannel === 'wapilot'
+                    ? isConnectingWapilot
+                      ? 'جارٍ فحص وربط WAPilot...'
+                      : 'فحص الاتصال وربط WAPilot'
                     : 'حفظ الإعدادات'}
                 </Button>
               </div>

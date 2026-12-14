@@ -384,6 +384,8 @@ export const WhatsAppAccountsPage: React.FC = () => {
                 {accounts.map((acc) => {
                   const assignedCount = acc.assignedEmployees?.length || 0;
                   const isCloud = acc.provider === 'cloud';
+                  const isWapilot = acc.provider === 'wapilot';
+                  const isApiManaged = isCloud || isWapilot;
                   return (
                     <tr key={acc.id} className="hover:bg-slate-50/50 transition-colors">
                       <td className="py-4 px-4 font-semibold text-slate-900">
@@ -393,7 +395,12 @@ export const WhatsAppAccountsPage: React.FC = () => {
                         </div>
                       </td>
                       <td className="py-4 px-4">
-                        {isCloud ? (
+                        {isWapilot ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <Globe className="w-3 h-3" />
+                            <span>WAPilot API v2</span>
+                          </span>
+                        ) : isCloud ? (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
                             <Globe className="w-3 h-3" />
                             <span>رسمي (Meta Cloud API)</span>
@@ -431,9 +438,9 @@ export const WhatsAppAccountsPage: React.FC = () => {
                       </td>
                       <td className="py-4 px-4">
                         <div className="flex items-center justify-center gap-2">
-                          {isCloud ? (
+                          {isApiManaged ? (
                             <span className="text-xs text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-100 font-medium">
-                              نشط وسحابي
+                              {isWapilot ? 'نشط (WAPilot)' : 'نشط وسحابي'}
                             </span>
                           ) : acc.status !== 'connected' ? (
                             <Button
@@ -458,7 +465,7 @@ export const WhatsAppAccountsPage: React.FC = () => {
                             </Button>
                           )}
 
-                          {!isCloud && (
+                          {!isApiManaged && (
                             <Button
                               variant="ghost"
                               size="sm"
