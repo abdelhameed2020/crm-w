@@ -1,4 +1,4 @@
-import { where } from 'firebase/firestore';
+import { limit, where } from 'firebase/firestore';
 import { FirestoreService } from '../firebase/firestore.service';
 import { COLLECTIONS } from '../firebase/collections';
 import type { Conversation, Assignment } from '../../types/conversation.types';
@@ -7,15 +7,18 @@ import { AutoAssignmentService } from './AutoAssignmentService';
 
 export class SlaMonitorService {
   private static isChecking = false;
+  private static lastCheckAt = 0;
 
   /**
-   * Scans conversations for breached First Response SLAs and escalates
+   * Scans open conversations for breached First Response SLAs and escalates (throttled to protect Firestore quota)
    */
   static async checkAndEscalateBreachedConversations(
     onBreachEscalated?: (conv: Conversation, prevAgentName: string, newAgentName?: string) => void
   ): Promise<number> {
-    if (this.isChecking) return 0;
+    const nowTs = Date.now();
+    if (this.isChecking || nowTs - this.lastCheckAt < 60_000) return 0;
     this.isChecking = true;
+    this.lastCheckAt = nowTs;
 
     let escalatedCount = 0;
 
@@ -23,7 +26,8 @@ export class SlaMonitorService {
       const now = Date.now();
       const conversations = await FirestoreService.list<Conversation>(
         COLLECTIONS.CONVERSATIONS,
-        where('status', '==', 'open')
+        where('status', '==', 'open'),
+        limit(50)
       );
 
       const breachedConversations = conversations.filter(

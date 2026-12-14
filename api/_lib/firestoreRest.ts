@@ -225,6 +225,13 @@ export async function listConversationMessageIds(
   return { docIds, externalIds };
 }
 
+export class FirestoreQuotaExceededError extends Error {
+  constructor(message = 'تم الوصول للحد اليومي المجاني لقاعدة بيانات Firebase Firestore (429 Quota Exceeded). يرجى الترقية إلى خطة Blaze في Firebase Console أو انتظار تصفير الحصة اليومية.') {
+    super(message);
+    this.name = 'FirestoreQuotaExceededError';
+  }
+}
+
 export async function getFirestoreDoc(collection: string, docId: string): Promise<Record<string, any> | null> {
   const sa = parseServiceAccount();
   if (!sa) return null;
@@ -233,6 +240,9 @@ export async function getFirestoreDoc(collection: string, docId: string): Promis
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
+  if (res.status === 429) {
+    throw new FirestoreQuotaExceededError();
+  }
   if (res.status === 404) return null;
   if (!res.ok) return null;
   const data: any = await res.json();
@@ -275,6 +285,10 @@ export async function upsertFirestoreDoc(
     },
     body: JSON.stringify({ fields }),
   });
+
+  if (res.status === 429) {
+    throw new FirestoreQuotaExceededError();
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

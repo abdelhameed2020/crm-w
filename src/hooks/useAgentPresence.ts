@@ -6,7 +6,7 @@ import type { Employee, EmployeePresenceStatus } from '../types/employee.types';
 
 import { AutoAssignmentService } from '../services/assignment/AutoAssignmentService';
 
-const HEARTBEAT_INTERVAL_MS = 45 * 1000; // 45 seconds
+const HEARTBEAT_INTERVAL_MS = 120 * 1000; // 2 minutes (conserves Firestore daily write quota)
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000;   // 5 minutes
 const HIDDEN_TAB_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 
@@ -63,8 +63,8 @@ export function useAgentPresence() {
           await FirestoreService.set<any>(COLLECTIONS.USERS, user.id, updateData, true);
         }
 
-        // If status became available, immediately process any waiting conversations in queue
-        if (statusToSet === 'available') {
+        // Only trigger queue check when agent explicitly transitions into available status
+        if (overrideStatus === 'available') {
           AutoAssignmentService.processWaitingQueue().catch(() => {});
         }
       } catch (err) {

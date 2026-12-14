@@ -18,8 +18,9 @@ export const AppLayout: React.FC = () => {
       processGatewaySync();
     }, 4000);
 
-    // 2. Sync Facebook Messenger Inbox periodically as a safety net (real-time delivery handled by Meta Webhook)
+    // 2. Sync Facebook Messenger Inbox periodically when tab is visible (safety net alongside real-time Webhook)
     const runMessengerSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       MessengerService.syncPageInbox({
         limitConversations: 15,
         silentIfUnconfigured: true,
@@ -27,11 +28,12 @@ export const AppLayout: React.FC = () => {
         console.warn('Background Messenger sync warning:', err);
       });
     };
-    const messengerInitialTimer = setTimeout(runMessengerSync, 2000);
-    const messengerTimer = setInterval(runMessengerSync, 15000);
+    const messengerInitialTimer = setTimeout(runMessengerSync, 3000);
+    const messengerTimer = setInterval(runMessengerSync, 60000);
 
-    // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 30 seconds)
+    // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 2 minutes when visible)
     const runSlaAndQueue = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       try {
         await SlaMonitorService.checkAndEscalateBreachedConversations();
         await AutoAssignmentService.processWaitingQueue();
@@ -40,8 +42,8 @@ export const AppLayout: React.FC = () => {
       }
     };
 
-    const slaInitialTimer = setTimeout(runSlaAndQueue, 5000);
-    const slaTimer = setInterval(runSlaAndQueue, 30000);
+    const slaInitialTimer = setTimeout(runSlaAndQueue, 8000);
+    const slaTimer = setInterval(runSlaAndQueue, 120000);
 
     return () => {
       clearInterval(syncTimer);

@@ -394,12 +394,20 @@ export const InboxPage: React.FC = () => {
     setMessengerSyncNotice(null);
     try {
       const result = await MessengerService.syncPageInbox();
-      if (!result.skipped) {
+      if (result.skipped) {
+        setMessengerSyncNotice({
+          type: 'success',
+          message: 'جارية عملية مزامنة في الخلفية بالفعل — انتظر ثوانٍ قليلة...',
+        });
+      } else {
         const msg =
           result.importedConversations > 0 || result.importedMessages > 0
             ? `تمت مزامنة ماسنجر: ${result.importedConversations} محادثة جديدة و ${result.importedMessages} رسالة جديدة.`
             : `تم فحص ماسنجر (${result.totalThreadsChecked} محادثة) — جميع الرسائل محدّثة بالفعل.`;
-        setMessengerSyncNotice({ type: 'success', message: msg });
+        setMessengerSyncNotice({
+          type: result.serverWarning ? 'error' : 'success',
+          message: result.serverWarning ? `${msg} (${result.serverWarning})` : msg,
+        });
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'تعذر مزامنة محادثات فيسبوك ماسنجر';

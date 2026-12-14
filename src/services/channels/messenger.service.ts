@@ -56,6 +56,7 @@ function base64ToBlob(base64Data: string, mimeType = 'application/octet-stream')
 
 export class MessengerService {
   private static isSyncing = false;
+  private static syncStartedAt = 0;
 
   static getStoredConfig(): MessengerLocalConfig {
     try {
@@ -649,7 +650,8 @@ export class MessengerService {
     limitConversations?: number;
     silentIfUnconfigured?: boolean;
   }): Promise<MessengerSyncResult> {
-    if (this.isSyncing) {
+    // Prevent permanent lock if a previous sync timed out or hung on Firestore retry
+    if (this.isSyncing && Date.now() - this.syncStartedAt < 25_000) {
       return { importedConversations: 0, importedMessages: 0, totalThreadsChecked: 0, pageName: '', skipped: true };
     }
 
@@ -659,6 +661,7 @@ export class MessengerService {
     const limitCount = options?.limitConversations || 25;
 
     this.isSyncing = true;
+    this.syncStartedAt = Date.now();
     try {
       // 1. If explicit credentials were NOT passed, try Vercel Serverless API (/api/messenger/sync) first
       if (!explicitPageId && !explicitToken) {
@@ -673,15 +676,29 @@ export class MessengerService {
             }
           }
 
-          const apiRes = await fetch('/api/messenger/sync', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ limitConversations: limitCount }),
-          });
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 20_000);
+          let apiRes: Response;
+          try {
+            apiRes = await fetch('/api/messenger/sync', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ limitConversations: limitCount }),
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
 
           const contentType = apiRes.headers.get('content-type') || '';
           if (contentType.includes('application/json')) {
             const apiData = await apiRes.json();
+            if (apiRes.status === 429) {
+              throw new Error(
+                apiData.error ||
+                  'تم الوصول للحد اليومي المجاني لقاعدة بيانات Firebase Firestore (Quota Exceeded). يرجى الترقية لخطة Blaze في Firebase Console أو انتظار تصفير الحصة.'
+              );
+            }
             if (apiRes.ok && apiData.success) {
               if (apiData.syncedOnServer) {
                 return {
@@ -715,6 +732,9 @@ export class MessengerService {
             }
           }
         } catch (serverErr) {
+          if (serverErr instanceof Error && serverErr.message.includes('Firebase Firestore')) {
+            throw serverErr;
+          }
           // Fall through to local token if available; otherwise rethrow real errors
           if (!stored.accessToken && !(serverErr instanceof TypeError)) {
             if (options?.silentIfUnconfigured) {

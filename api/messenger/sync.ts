@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import {
+  FirestoreQuotaExceededError,
   getFirestoreDoc,
   listConversationMessageIds,
   upsertFirestoreDoc,
@@ -11,6 +12,8 @@ import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 let webhookSubscribedForPageId = '';
+// In-memory cache of last synced Meta message ID per conversation (saves 100% of Firestore reads on unchanged polls)
+const warmSyncedMidCache = new Map<string, string>();
 
 interface VercelRequest extends IncomingMessage {
   body?: any;
@@ -138,12 +141,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Persist directly to Firestore on server when service account is verified
     let importedConversations = 0;
     let importedMessages = 0;
+    let quotaExceededError: string | null = null;
     const serverErrors: string[] = [];
 
     // Process threads in parallel and short-circuit unchanged conversations immediately
     await Promise.all(
       threads.map(async (thread) => {
         try {
+          if (quotaExceededError) return;
           const participants: any[] = thread.participants?.data || [];
           const customerParticipant =
             participants.find((p) => String(p.id) !== pageId) || participants[0];
@@ -164,11 +169,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             : thread.updated_time
             ? new Date(thread.updated_time).getTime()
             : Date.now();
+          const latestMid = latestMsg?.id ? String(latestMsg.id) : '';
+
+          // Zero-read fast path: if warm server memory already synced this exact latest Meta mid, skip without touching Firestore!
+          if (latestMid && warmSyncedMidCache.get(convId) === latestMid) {
+            return;
+          }
 
           // Check existing conversation FIRST — short-circuit ONLY when the latest Meta mid was already synced
           const existingConv = await getFirestoreDoc('conversations', convId);
           const existingLastTs = Number(existingConv?.lastMessageTimestamp) || 0;
-          const latestMid = latestMsg?.id ? String(latestMsg.id) : '';
           const lastSyncedFbMid = String(existingConv?.metadata?.lastSyncedFbMid || '');
           if (
             existingConv &&
@@ -176,6 +186,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             lastSyncedFbMid === latestMid &&
             existingConv.metadata?.messengerPsid
           ) {
+            warmSyncedMidCache.set(convId, latestMid);
             return;
           }
 
@@ -323,8 +334,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               createdAt: latestTs,
               updatedAt: latestTs,
             });
-            if (convOk) importedConversations += 1;
-            else serverErrors.push(`Failed writing conversation ${convId}`);
+            if (convOk) {
+              importedConversations += 1;
+              if (latestMid) warmSyncedMidCache.set(convId, latestMid);
+            } else {
+              serverErrors.push(`Failed writing conversation ${convId}`);
+            }
           } else {
             const shouldUpdatePreview = latestTs >= existingLastTs;
             const convOk = await upsertFirestoreDoc('conversations', convId, {
@@ -351,14 +366,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               },
               updatedAt: Date.now(),
             });
-            if (!convOk) serverErrors.push(`Failed updating conversation ${convId}`);
+            if (convOk) {
+              if (latestMid) warmSyncedMidCache.set(convId, latestMid);
+            } else {
+              serverErrors.push(`Failed updating conversation ${convId}`);
+            }
           }
         } catch (err: any) {
+          if (err instanceof FirestoreQuotaExceededError) {
+            quotaExceededError = err.message;
+            return;
+          }
           console.error('[MessengerServerSync] Thread sync error:', err);
           serverErrors.push(err?.message || 'Unknown server sync error');
         }
       })
     );
+
+    if (quotaExceededError) {
+      return res.status(429).json({
+        success: false,
+        code: 'FIRESTORE_QUOTA_EXCEEDED',
+        error: quotaExceededError,
+      });
+    }
 
     // Self-healing fallback: if server-side Firestore writes encountered any errors, return threads for client-side persistence!
     if (serverErrors.length > 0 && importedMessages === 0 && importedConversations === 0) {

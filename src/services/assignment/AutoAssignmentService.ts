@@ -1,3 +1,4 @@
+import { limit, where } from 'firebase/firestore';
 import { FirestoreService } from '../firebase/firestore.service';
 import { COLLECTIONS } from '../firebase/collections';
 import type { Employee } from '../../types/employee.types';
@@ -370,15 +371,25 @@ export class AutoAssignmentService {
     }
   }
 
+  private static lastQueueCheckAt = 0;
+
   /**
    * Process unassigned conversations in waiting queue (FIFO - oldest first)
-   * Whenever an agent becomes available, or on sync cycles.
+   * Scoped strictly to waiting_for_agent documents and throttled to conserve Firestore quota.
    */
-  static async processWaitingQueue(): Promise<number> {
+  static async processWaitingQueue(force = false): Promise<number> {
+    const now = Date.now();
+    if (!force && now - this.lastQueueCheckAt < 60_000) return 0;
+    this.lastQueueCheckAt = now;
+
     const settings = await this.getSettings();
     if (!settings.enabled) return 0;
 
-    const convs = await FirestoreService.list<Conversation>(COLLECTIONS.CONVERSATIONS);
+    const convs = await FirestoreService.list<Conversation>(
+      COLLECTIONS.CONVERSATIONS,
+      where('queueStatus', '==', 'waiting_for_agent'),
+      limit(25)
+    );
     const waitingConvs = convs
       .filter((c) => c.status !== 'closed' && (!c.assignedEmployeeId || c.queueStatus === 'waiting_for_agent'))
       .sort((a, b) => a.createdAt - b.createdAt);
