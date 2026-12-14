@@ -572,12 +572,18 @@ export const InboxPage: React.FC = () => {
       timestamp: Date.now(),
     };
 
+    // Optimistically show message immediately in UI
+    setMessages((prev) => (prev.some((m) => m.id === newMessage.id) ? prev : [...prev, newMessage]));
+
     try {
-      const createPromise = MessagesService.createMessage(newMessage);
+      // Persist initial message & conversation preview in background (never block outbound channel delivery!)
+      const createPromise = MessagesService.createMessage(newMessage).catch((err) => {
+        console.warn('Initial Firestore message create warning:', err);
+      });
 
       if (selectedConversation.channel === 'whatsapp' || selectedConversation.channel === 'messenger') {
-        // Dispatch to external channel IMMEDIATELY in parallel with Firestore persistence (zero Firestore bottleneck)
-        const deliveryPromise = channelManager
+        // Dispatch to external channel IMMEDIATELY without waiting for Firestore write ack
+        const delivery = await channelManager
           .sendMessage(
             {
               id: accountId,
@@ -596,26 +602,53 @@ export const InboxPage: React.FC = () => {
           )
           .catch((gwErr: unknown) => ({
             success: false as const,
+            externalMessageId: undefined,
             error: gwErr instanceof Error ? gwErr.message : 'تعذر الاتصال بخادم القناة',
           }));
 
-        const [, delivery] = await Promise.all([createPromise, deliveryPromise]);
+        const finalStatus = delivery.success ? ('sent' as const) : ('failed' as const);
+
+        // Immediately update UI bubble status (turns clock icon -> checkmark right away!)
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === newMessage.id
+              ? {
+                  ...m,
+                  status: finalStatus,
+                  ...(delivery.externalMessageId ? { externalMessageId: delivery.externalMessageId } : {}),
+                }
+              : m
+          )
+        );
 
         if (delivery.success) {
           setSendError(null);
-          MessagesService.updateMessageStatus(newMessage.id, 'sent', delivery.externalMessageId).catch((err) => {
-            console.warn('Failed updating sent status:', err);
-          });
         } else {
           const reason = delivery.error || 'تعذر تسليم الرسالة عبر القناة المختارة';
           console.warn('Channel delivery failed:', reason);
           setSendError(reason);
-          MessagesService.updateMessageStatus(newMessage.id, 'failed').catch(() => {});
         }
+
+        // Persist final message status safely with set(merge: true) so it never fails or races with createPromise
+        FirestoreService.set<Message>(
+          COLLECTIONS.MESSAGES,
+          newMessage.id,
+          {
+            ...newMessage,
+            status: finalStatus,
+            ...(delivery.externalMessageId ? { externalMessageId: delivery.externalMessageId } : {}),
+          },
+          true
+        ).catch((err) => {
+          console.warn('Failed persisting final message status:', err);
+        });
+
+        void createPromise;
       } else {
         await createPromise;
         setTimeout(() => {
-          MessagesService.updateMessageStatus(newMessage.id, 'sent');
+          setMessages((prev) => prev.map((m) => (m.id === newMessage.id ? { ...m, status: 'sent' } : m)));
+          MessagesService.updateMessageStatus(newMessage.id, 'sent').catch(() => {});
         }, 500);
       }
 

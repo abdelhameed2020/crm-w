@@ -27,8 +27,8 @@ export const AppLayout: React.FC = () => {
         console.warn('Background Messenger sync warning:', err);
       });
     };
-    const messengerInitialTimer = setTimeout(runMessengerSync, 3000);
-    const messengerTimer = setInterval(runMessengerSync, 45000);
+    const messengerInitialTimer = setTimeout(runMessengerSync, 2000);
+    const messengerTimer = setInterval(runMessengerSync, 15000);
 
     // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 30 seconds)
     const runSlaAndQueue = async () => {

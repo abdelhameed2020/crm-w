@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import {
   getFirestoreDoc,
   hasServiceAccountConfig,
+  listConversationMessageIds,
   upsertFirestoreDoc,
   verifyFirebaseIdToken,
 } from '../_lib/firestoreRest.js';
@@ -132,10 +133,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             ? new Date(thread.updated_time).getTime()
             : Date.now();
 
-          // Check existing conversation FIRST — skip unchanged threads immediately (0 extra reads!)
+          // Check existing conversation FIRST — short-circuit ONLY when the latest Meta mid was already synced
           const existingConv = await getFirestoreDoc('conversations', convId);
           const existingLastTs = Number(existingConv?.lastMessageTimestamp) || 0;
-          if (existingConv && existingLastTs >= latestTs && existingConv.metadata?.messengerPsid) {
+          const latestMid = latestMsg?.id ? String(latestMsg.id) : '';
+          const lastSyncedFbMid = String(existingConv?.metadata?.lastSyncedFbMid || '');
+          if (
+            existingConv &&
+            latestMid &&
+            lastSyncedFbMid === latestMid &&
+            existingConv.metadata?.messengerPsid
+          ) {
             return;
           }
 
@@ -148,7 +156,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             (latestMsg?.attachments?.data?.length ? '[مرفق من ماسنجر]' : '') ||
             'محادثة ماسنجر';
 
-          const existingCustomer = await getFirestoreDoc('customers', customerId);
+          const [existingCustomer, existingMsgLookup] = await Promise.all([
+            getFirestoreDoc('customers', customerId),
+            listConversationMessageIds(convId),
+          ]);
+
           if (!existingCustomer) {
             await upsertFirestoreDoc('customers', customerId, {
               id: customerId,
@@ -166,26 +178,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             });
           }
 
-          // Only inspect messages that could actually be newer than existingLastTs
-          const candidateMessages = existingConv
-            ? rawMessages.filter((m) => {
-                const msgTs = m.created_time ? new Date(m.created_time).getTime() : latestTs;
-                return msgTs >= existingLastTs - 10_000;
-              })
-            : rawMessages;
-
+          // Inspect all messages in the fetched window and skip any already present by docId OR externalMessageId
           let newCustomerMsgs = 0;
           let newMsgs = 0;
 
           await Promise.all(
-            candidateMessages.map(async (m) => {
+            rawMessages.map(async (m) => {
               if (!m.id) return;
               const rawMid = String(m.id);
               const sanitizedMid = rawMid.replace(/[^a-zA-Z0-9_-]/g, '_');
               const msgId = `msg_fb_${sanitizedMid}`;
 
-              const existingMsg = await getFirestoreDoc('messages', msgId);
-              if (existingMsg) return;
+              if (existingMsgLookup.docIds.has(msgId) || existingMsgLookup.externalIds.has(rawMid)) {
+                return;
+              }
 
               const isPageSender = String(m.from?.id || '') === pageId;
               const msgTs = m.created_time ? new Date(m.created_time).getTime() : latestTs;
@@ -277,16 +283,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 fbThreadId: thread.id,
                 pageId,
                 pageName,
+                ...(latestMid ? { lastSyncedFbMid: latestMid } : {}),
               },
               createdAt: latestTs,
               updatedAt: latestTs,
             });
             importedConversations += 1;
-          } else if (newMsgs > 0 || latestTs > existingLastTs) {
+          } else {
+            const shouldUpdatePreview = latestTs >= existingLastTs;
             await upsertFirestoreDoc('conversations', convId, {
-              lastMessageSnippet: latestSnippet,
-              lastMessageTimestamp: Math.max(latestTs, existingLastTs),
-              lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
+              ...(shouldUpdatePreview
+                ? {
+                    lastMessageSnippet: latestSnippet,
+                    lastMessageTimestamp: latestTs,
+                    lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
+                  }
+                : {}),
               ...(newCustomerMsgs > 0
                 ? {
                     status: 'open',
@@ -299,6 +311,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 fbThreadId: thread.id,
                 pageId,
                 pageName,
+                ...(latestMid ? { lastSyncedFbMid: latestMid } : {}),
               },
               updatedAt: Date.now(),
             });

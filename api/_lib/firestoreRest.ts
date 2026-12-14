@@ -138,6 +138,59 @@ function fromFirestoreValue(val: Record<string, any>): any {
   return null;
 }
 
+export async function listConversationMessageIds(
+  conversationId: string
+): Promise<{ docIds: Set<string>; externalIds: Set<string> }> {
+  const docIds = new Set<string>();
+  const externalIds = new Set<string>();
+  const sa = parseServiceAccount();
+  if (!sa) return { docIds, externalIds };
+
+  try {
+    const token = await getGoogleAccessToken(sa);
+    const url = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents:runQuery`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'messages' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'conversationId' },
+              op: 'EQUAL',
+              value: { stringValue: conversationId },
+            },
+          },
+          select: {
+            fields: [{ fieldPath: 'id' }, { fieldPath: 'externalMessageId' }],
+          },
+          limit: 200,
+        },
+      }),
+    });
+
+    if (!res.ok) return { docIds, externalIds };
+    const rows: any[] = await res.json();
+    for (const row of rows) {
+      const doc = row?.document;
+      if (!doc?.name) continue;
+      const docNameParts = String(doc.name).split('/');
+      const docId = docNameParts[docNameParts.length - 1];
+      if (docId) docIds.add(docId);
+      const extId = doc.fields?.externalMessageId?.stringValue;
+      if (extId) externalIds.add(String(extId));
+    }
+  } catch {
+    // Fallback to empty sets (individual doc check will still protect idempotency)
+  }
+
+  return { docIds, externalIds };
+}
+
 export async function getFirestoreDoc(collection: string, docId: string): Promise<Record<string, any> | null> {
   const sa = parseServiceAccount();
   if (!sa) return null;
