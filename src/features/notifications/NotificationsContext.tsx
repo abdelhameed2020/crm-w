@@ -108,21 +108,40 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
         setActiveToasts((prev) => prev.filter((t) => t.id !== item.id));
       }, 8000);
 
-      // Play audible notification chime
-      if (soundEnabledRef.current && prefs.soundEnabled) {
-        NotificationService.playSound(item.kind);
-      }
+      const targetUrl = item.conversationId
+        ? `/inbox?conv=${encodeURIComponent(item.conversationId)}`
+        : '/inbox';
 
-      // Show native OS/Browser desktop notification (works even when tab is minimized or in background)
-      if (prefs.browserPush && NotificationService.getBrowserPermission() === 'granted') {
+      const isMobile = NotificationService.isMobileDevice();
+      const canUseNativeOsAlert =
+        prefs.browserPush && NotificationService.getBrowserPermission() === 'granted';
+
+      // Show native OS/Mobile notification via Service Worker (uses phone's Notification Volume stream + vibrate!)
+      if (canUseNativeOsAlert) {
         NotificationService.showDesktopNotification({
           title: item.title,
           body: item.body,
-          tag: `crm_${item.conversationId}`,
+          tag: `crm_${item.conversationId || item.id}`,
+          url: targetUrl,
           onClick: () => {
-            navigate(`/inbox?conv=${encodeURIComponent(item.conversationId)}`);
+            navigate(targetUrl);
           },
+        }).then((shown) => {
+          // On Desktop (or if native OS notification failed on mobile), also play Web Audio chime
+          if ((!isMobile || !shown) && soundEnabledRef.current && prefs.soundEnabled) {
+            NotificationService.playSound(item.kind);
+          }
         });
+      } else if (soundEnabledRef.current && prefs.soundEnabled) {
+        // Fallback when OS notification permission is not yet granted: Web Audio chime + mobile vibrate
+        NotificationService.playSound(item.kind);
+        if (isMobile && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate([200, 100, 200]);
+          } catch {
+            // Ignore vibrate error
+          }
+        }
       }
     },
     [navigate]
@@ -265,7 +284,6 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
   }, []);
 
   const testNotification = useCallback(() => {
-    NotificationService.playSound('message');
     const sample: AppNotificationItem = {
       id: `test_${Date.now()}`,
       conversationId: '',
@@ -281,12 +299,20 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
       setActiveToasts((prev) => prev.filter((t) => t.id !== sample.id));
     }, 6000);
 
+    const isMobile = NotificationService.isMobileDevice();
     if (NotificationService.getBrowserPermission() === 'granted') {
       NotificationService.showDesktopNotification({
         title: sample.title,
         body: sample.body,
-        tag: 'crm_test_alert',
+        tag: `crm_test_alert_${Date.now()}`,
+        url: '/inbox',
+      }).then((shown) => {
+        if (!isMobile || !shown) {
+          NotificationService.playSound('message');
+        }
       });
+    } else {
+      NotificationService.playSound('message');
     }
   }, []);
 

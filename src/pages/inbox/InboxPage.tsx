@@ -98,6 +98,7 @@ export const InboxPage: React.FC = () => {
   const hasInitialScrolledConvRef = useRef<string | null>(null);
   const prevMsgCountRef = useRef<number>(0);
   const isNearBottomRef = useRef<boolean>(true);
+  const userTouchedScrollRef = useRef<boolean>(false);
   const [showScrollToBottomBtn, setShowScrollToBottomBtn] = useState(false);
   const [openedUnreadCount, setOpenedUnreadCount] = useState(0);
 
@@ -255,6 +256,7 @@ export const InboxPage: React.FC = () => {
     if (!container) return;
     if (behavior === 'auto') {
       container.scrollTop = container.scrollHeight;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
     } else {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
@@ -271,15 +273,16 @@ export const InboxPage: React.FC = () => {
     setShowScrollToBottomBtn(!nearBottom);
   };
 
-  // Reset scroll tracking whenever switching to a different conversation
+  // Reset scroll tracking whenever switching conversations or opening the mobile chat pane
   useEffect(() => {
     hasInitialScrolledConvRef.current = null;
     prevMsgCountRef.current = 0;
     isNearBottomRef.current = true;
+    userTouchedScrollRef.current = false;
     setShowScrollToBottomBtn(false);
-  }, [selectedConversation?.id]);
+  }, [selectedConversation?.id, mobileTab]);
 
-  // Messenger-style smart scroll:
+  // Messenger-style smart scroll (works reliably on both Desktop and Mobile hidden->flex transitions):
   // 1) On opening a conversation: jump to first unread message if any, otherwise straight to latest message (bottom).
   // 2) On subsequent new messages: auto-scroll if agent just sent a message or user is already near the bottom.
   useEffect(() => {
@@ -288,21 +291,45 @@ export const InboxPage: React.FC = () => {
     // Wait until messages actually belong to the newly selected conversation (not stale from previous chat)
     if (messages[0]?.conversationId !== convId) return;
 
+    // On mobile screens (< 768px), wait until the chat tab is actually visible (not display:none)
+    const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+    if (isMobileViewport && mobileTab !== 'chat') return;
+
     const isInitialLoadForConv = hasInitialScrolledConvRef.current !== convId;
 
     if (isInitialLoadForConv) {
       hasInitialScrolledConvRef.current = convId;
       prevMsgCountRef.current = messages.length;
+      userTouchedScrollRef.current = false;
 
-      requestAnimationFrame(() => {
+      const performInitialJump = () => {
+        if (userTouchedScrollRef.current) return;
+        const container = messagesContainerRef.current;
+        if (!container || container.clientHeight === 0) return;
+
         if (firstUnreadRef.current) {
           firstUnreadRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
           handleMessagesScroll();
         } else {
           scrollToBottom('auto');
         }
+      };
+
+      // Double rAF + short mobile layout settle timers ensure mobile browsers scroll AFTER hidden->flex paint
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        performInitialJump();
+        raf2 = requestAnimationFrame(performInitialJump);
       });
-      return;
+      const t1 = window.setTimeout(performInitialJump, 120);
+      const t2 = window.setTimeout(performInitialJump, 320);
+
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+        window.clearTimeout(t1);
+        window.clearTimeout(t2);
+      };
     }
 
     if (messages.length > prevMsgCountRef.current) {
@@ -312,7 +339,7 @@ export const InboxPage: React.FC = () => {
       }
     }
     prevMsgCountRef.current = messages.length;
-  }, [messages, selectedConversation?.id, firstUnreadMessageId]);
+  }, [messages, selectedConversation?.id, firstUnreadMessageId, mobileTab]);
 
   // Real-time customer notes subscription
   useEffect(() => {
@@ -1463,6 +1490,12 @@ export const InboxPage: React.FC = () => {
                 <div
                   ref={messagesContainerRef}
                   onScroll={handleMessagesScroll}
+                  onTouchStart={() => {
+                    userTouchedScrollRef.current = true;
+                  }}
+                  onWheel={() => {
+                    userTouchedScrollRef.current = true;
+                  }}
                   className="flex-1 overflow-y-auto p-4 space-y-3"
                 >
                   {messages.length === 0 ? (

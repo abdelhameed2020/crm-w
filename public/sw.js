@@ -1,7 +1,7 @@
 // CRM Awlad Yahya - Progressive Web App Service Worker
-// Version: 1.0.0 (Build shell precache)
+// Version: 1.1.0 (Native OS Notification support + Build shell precache)
 
-const CACHE_NAME = 'crm-awlad-yahya-v1';
+const CACHE_NAME = 'crm-awlad-yahya-v2';
 
 // Static App Shell assets only - NEVER cache dynamic CRM data, Firebase queries, or Gateway messages
 const PRECACHE_ASSETS = [
@@ -62,6 +62,29 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
   }
+});
+
+// Handle click on native OS / Mobile PWA notification: focus existing window or open conversation directly
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/inbox';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.focus();
+          if ('navigate' in client && targetUrl) {
+            client.navigate(targetUrl).catch(() => {});
+          }
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+    })
+  );
 });
 
 self.addEventListener('fetch', (event) => {

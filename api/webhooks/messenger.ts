@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
-import { getFirestoreDoc, upsertFirestoreDoc } from '../_lib/firestoreRest.js';
+import { getFirestoreDoc, hasServiceAccountConfig, upsertFirestoreDoc } from '../_lib/firestoreRest.js';
 import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
@@ -31,8 +31,18 @@ async function fetchSenderName(psid: string, pageToken?: string): Promise<string
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // 1. Meta Webhook Challenge Verification (GET)
+  // 1. Meta Webhook Challenge Verification & Safe Health Check (GET)
   if (req.method === 'GET') {
+    if (req.query['health'] === '1') {
+      return res.status(200).json({
+        status: 'ok',
+        service: 'OmniCRM Messenger Webhook',
+        hasServiceAccount: hasServiceAccountConfig(),
+        hasPageToken: Boolean(process.env.META_MESSENGER_PAGE_ACCESS_TOKEN),
+        hasPageId: Boolean(process.env.META_MESSENGER_PAGE_ID),
+        hasVerifyToken: Boolean(process.env.META_WEBHOOK_VERIFY_TOKEN),
+      });
+    }
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
@@ -176,6 +186,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 ...(existingConv?.metadata || {}),
                 messengerPsid: psid,
                 pageId,
+                lastSyncedFbMid: mid,
               },
               createdAt: existingConv?.createdAt || timestamp,
               updatedAt: timestamp,

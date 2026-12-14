@@ -20,9 +20,19 @@ export const AppLayout: React.FC = () => {
       processGatewaySync();
     }, 4000);
 
-    // 2. Sync Facebook Messenger Inbox periodically when tab is visible (safety net alongside real-time Webhook)
+    // 2. Sync Facebook Messenger Inbox periodically when tab is visible.
+    // Fast 12s cadence when actively on /inbox (uses 0-read warm server cache for unchanged threads!),
+    // and 45s on other pages as a safety net alongside Meta's real-time Webhook.
+    let lastMessengerPollAt = 0;
     const runMessengerSync = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const isInboxRoute =
+        typeof window !== 'undefined' && window.location.pathname.startsWith('/inbox');
+      const minIntervalMs = isInboxRoute ? 12000 : 45000;
+      const now = Date.now();
+      if (now - lastMessengerPollAt < minIntervalMs - 1000) return;
+      lastMessengerPollAt = now;
+
       MessengerService.syncPageInbox({
         limitConversations: 15,
         silentIfUnconfigured: true,
@@ -30,8 +40,8 @@ export const AppLayout: React.FC = () => {
         console.warn('Background Messenger sync warning:', err);
       });
     };
-    const messengerInitialTimer = setTimeout(runMessengerSync, 3000);
-    const messengerTimer = setInterval(runMessengerSync, 60000);
+    const messengerInitialTimer = setTimeout(runMessengerSync, 2000);
+    const messengerTimer = setInterval(runMessengerSync, 12000);
 
     // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 2 minutes when visible)
     const runSlaAndQueue = async () => {

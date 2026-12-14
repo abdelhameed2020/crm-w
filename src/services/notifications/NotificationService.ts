@@ -156,15 +156,54 @@ export class NotificationService {
     }
   }
 
-  static showDesktopNotification(params: {
+  static isMobileDevice(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  }
+
+  /**
+   * Dispatches a native OS / Mobile Notification.
+   * Uses ServiceWorkerRegistration.showNotification() when available (required on Android Chrome/PWA)
+   * so the phone plays its native notification tone using the phone's Notification Volume stream
+   * (مستوى صوت الإشعارات) + vibration, independent of Media Volume!
+   */
+  static async showDesktopNotification(params: {
     title: string;
     body: string;
     tag?: string;
+    url?: string;
     onClick?: () => void;
-  }): void {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    if (Notification.permission !== 'granted') return;
+  }): Promise<boolean> {
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    if (Notification.permission !== 'granted') return false;
 
+    const targetUrl = params.url || '/inbox';
+
+    // 1. Prefer Service Worker showNotification (uses native Android/OS Notification Volume stream + vibrate)
+    if ('serviceWorker' in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(params.title, {
+            body: params.body,
+            icon: '/icons/icon-192x192.png',
+            badge: '/icons/icon-192x192.png',
+            tag: params.tag,
+            dir: 'rtl',
+            lang: 'ar',
+            silent: false,
+            renotify: true,
+            vibrate: [200, 100, 200],
+            data: { url: targetUrl },
+          } as NotificationOptions);
+          return true;
+        }
+      } catch {
+        // Fall through to standard window.Notification on desktop if SW not ready
+      }
+    }
+
+    // 2. Desktop fallback: standard Notification constructor
     try {
       const notif = new Notification(params.title, {
         body: params.body,
@@ -173,6 +212,7 @@ export class NotificationService {
         tag: params.tag,
         dir: 'rtl',
         lang: 'ar',
+        silent: false,
       });
 
       notif.onclick = () => {
@@ -192,8 +232,10 @@ export class NotificationService {
           // Ignore close error
         }
       }, 9000);
+      return true;
     } catch {
       // Fallback safely if OS blocks notification constructor
+      return false;
     }
   }
 
