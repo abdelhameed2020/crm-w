@@ -11,23 +11,44 @@ let cachedToken: { token: string; expiresAt: number } | null = null;
 function parseServiceAccount(): ServiceAccount | null {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
   if (!raw) return null;
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
+
+  // Strip accidental surrounding single/double quotes from env dashboard copy-paste
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (inner.startsWith('{') || /^[A-Za-z0-9+/=\s]+$/.test(inner)) {
+      trimmed = inner;
+    }
+  }
+
   const candidates = [trimmed];
 
   // Also support Base64-encoded service account JSON (common in Vercel env vars)
   if (!trimmed.startsWith('{')) {
     try {
-      candidates.push(Buffer.from(trimmed, 'base64').toString('utf8'));
+      candidates.push(Buffer.from(trimmed.replace(/\s+/g, ''), 'base64').toString('utf8'));
     } catch {
       // Ignore base64 decode failure
     }
   }
 
+  // Also try fixing raw unescaped newlines inside private_key if pasted raw into Vercel UI
+  if (trimmed.startsWith('{') && trimmed.includes('\n')) {
+    candidates.push(trimmed.replace(/\r?\n/g, '\\n'));
+  }
+
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed.project_id && parsed.client_email && parsed.private_key) {
-        return parsed as ServiceAccount;
+      if (parsed && typeof parsed === 'object' && parsed.project_id && parsed.client_email && parsed.private_key) {
+        return {
+          project_id: String(parsed.project_id).trim(),
+          client_email: String(parsed.client_email).trim(),
+          private_key: String(parsed.private_key).replace(/\\n/g, '\n'),
+        };
       }
     } catch {
       // Try next candidate
@@ -40,6 +61,19 @@ function parseServiceAccount(): ServiceAccount | null {
 
 export function hasServiceAccountConfig(): boolean {
   return parseServiceAccount() !== null;
+}
+
+export async function verifyServiceAccountAccess(): Promise<{ ok: boolean; error?: string }> {
+  const sa = parseServiceAccount();
+  if (!sa) {
+    return { ok: false, error: 'FIREBASE_SERVICE_ACCOUNT_KEY is missing or could not be parsed as JSON/Base64.' };
+  }
+  try {
+    await getGoogleAccessToken(sa);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to obtain Google OAuth access token from Service Account.' };
+  }
 }
 
 function base64UrlEncode(input: Buffer | string): string {

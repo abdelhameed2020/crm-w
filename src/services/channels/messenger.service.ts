@@ -26,6 +26,7 @@ export interface MessengerSyncResult {
   totalThreadsChecked: number;
   pageName: string;
   skipped?: boolean;
+  serverWarning?: string;
 }
 
 function mapGraphError(errData: any, fallback: string): string {
@@ -688,14 +689,22 @@ export class MessengerService {
                   importedMessages: apiData.importedMessages || 0,
                   totalThreadsChecked: apiData.totalThreadsChecked || 0,
                   pageName: apiData.pageName || stored.pageName || 'صفحة فيسبوك',
+                  ...(apiData.serverWarning ? { serverWarning: String(apiData.serverWarning) } : {}),
                 };
               }
               if (Array.isArray(apiData.threads) && apiData.pageId) {
-                return await this.persistThreadsToFirestore(
+                if (apiData.serverWarning) {
+                  console.warn('[MessengerSync] Falling back to client Firestore sync:', apiData.serverWarning);
+                }
+                const clientRes = await this.persistThreadsToFirestore(
                   apiData.threads,
                   String(apiData.pageId),
                   String(apiData.pageName || stored.pageName || 'صفحة فيسبوك')
                 );
+                return {
+                  ...clientRes,
+                  ...(apiData.serverWarning ? { serverWarning: String(apiData.serverWarning) } : {}),
+                };
               }
             }
             // If server is configured and returned a real Meta Graph API error (not 404/503), surface it

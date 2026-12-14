@@ -1,15 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import {
   getFirestoreDoc,
-  hasServiceAccountConfig,
   listConversationMessageIds,
   upsertFirestoreDoc,
   verifyFirebaseIdToken,
+  verifyServiceAccountAccess,
 } from '../_lib/firestoreRest.js';
 import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
+let webhookSubscribedForPageId = '';
 
 interface VercelRequest extends IncomingMessage {
   body?: any;
@@ -92,21 +93,52 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const threads: any[] = Array.isArray(graphData.data) ? graphData.data : [];
 
-    // If Firebase Service Account is not configured on Vercel, return threads so the authenticated client persists them
-    if (!hasServiceAccountConfig()) {
+    // Best-effort once per cold start: ensure the Facebook Page is subscribed to our App Webhook for real-time inbound delivery
+    if (webhookSubscribedForPageId !== pageId) {
+      webhookSubscribedForPageId = pageId;
+      fetch(
+        `${GRAPH_BASE}/${encodeURIComponent(pageId)}/subscribed_apps?subscribed_fields=${encodeURIComponent('messages,messaging_postbacks,message_deliveries,message_reads')}&access_token=${encodeURIComponent(effectivePageToken)}`,
+        { method: 'POST' }
+      ).catch(() => {});
+    }
+
+    // Fetch embedded messages directly if any thread came back without messages.data
+    await Promise.all(
+      threads.map(async (thread) => {
+        if ((!Array.isArray(thread.messages?.data) || thread.messages.data.length === 0) && thread.id) {
+          try {
+            const msgUrl = `${GRAPH_BASE}/${encodeURIComponent(thread.id)}/messages?fields=${encodeURIComponent('id,message,created_time,from,attachments{id,mime_type,name,size,image_data,video_data,file_url},sticker')}&limit=${messagesPerThread}&access_token=${encodeURIComponent(effectivePageToken)}`;
+            const mRes = await fetch(msgUrl);
+            const mData: any = await mRes.json();
+            if (mRes.ok && Array.isArray(mData.data)) {
+              thread.messages = { data: mData.data };
+            }
+          } catch {
+            // Ignore single thread message fallback error
+          }
+        }
+      })
+    );
+
+    // Verify Firebase Service Account can actually mint an OAuth token before attempting server-side Firestore sync.
+    // If missing or misconfigured, seamlessly fall back to returning threads so the authenticated client persists them!
+    const saCheck = await verifyServiceAccountAccess();
+    if (!saCheck.ok) {
       return res.status(200).json({
         success: true,
         syncedOnServer: false,
         pageId,
         pageName,
         totalThreadsChecked: threads.length,
+        serverWarning: saCheck.error,
         threads,
       });
     }
 
-    // Persist directly to Firestore on server when service account is available
+    // Persist directly to Firestore on server when service account is verified
     let importedConversations = 0;
     let importedMessages = 0;
+    const serverErrors: string[] = [];
 
     // Process threads in parallel and short-circuit unchanged conversations immediately
     await Promise.all(
@@ -162,7 +194,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ]);
 
           if (!existingCustomer) {
-            await upsertFirestoreDoc('customers', customerId, {
+            const custOk = await upsertFirestoreDoc('customers', customerId, {
               id: customerId,
               name: customerName,
               leadStatus: 'new',
@@ -176,6 +208,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               updatedAt: latestTs,
               lastContactedAt: latestTs,
             });
+            if (!custOk) serverErrors.push(`Failed writing customer ${customerId}`);
           }
 
           // Inspect all messages in the fetched window and skip any already present by docId OR externalMessageId
@@ -259,12 +292,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 importedMessages += 1;
                 newMsgs += 1;
                 if (!isPageSender) newCustomerMsgs += 1;
+              } else {
+                serverErrors.push(`Failed writing message ${msgId}`);
               }
             })
           );
 
           if (!existingConv) {
-            await upsertFirestoreDoc('conversations', convId, {
+            const convOk = await upsertFirestoreDoc('conversations', convId, {
               id: convId,
               customerId,
               customerName: existingCustomer?.name || customerName,
@@ -288,10 +323,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               createdAt: latestTs,
               updatedAt: latestTs,
             });
-            importedConversations += 1;
+            if (convOk) importedConversations += 1;
+            else serverErrors.push(`Failed writing conversation ${convId}`);
           } else {
             const shouldUpdatePreview = latestTs >= existingLastTs;
-            await upsertFirestoreDoc('conversations', convId, {
+            const convOk = await upsertFirestoreDoc('conversations', convId, {
               ...(shouldUpdatePreview
                 ? {
                     lastMessageSnippet: latestSnippet,
@@ -315,12 +351,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               },
               updatedAt: Date.now(),
             });
+            if (!convOk) serverErrors.push(`Failed updating conversation ${convId}`);
           }
-        } catch (err) {
+        } catch (err: any) {
           console.error('[MessengerServerSync] Thread sync error:', err);
+          serverErrors.push(err?.message || 'Unknown server sync error');
         }
       })
     );
+
+    // Self-healing fallback: if server-side Firestore writes encountered any errors, return threads for client-side persistence!
+    if (serverErrors.length > 0 && importedMessages === 0 && importedConversations === 0) {
+      return res.status(200).json({
+        success: true,
+        syncedOnServer: false,
+        pageId,
+        pageName,
+        totalThreadsChecked: threads.length,
+        serverWarning: serverErrors[0],
+        threads,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -330,6 +381,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       totalThreadsChecked: threads.length,
       importedConversations,
       importedMessages,
+      ...(serverErrors.length > 0 ? { serverWarning: serverErrors[0] } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({
