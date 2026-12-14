@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { InstallPwaButton } from '../components/pwa/InstallPwaButton';
+import { useNotifications } from '../features/notifications/NotificationsContext';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -23,10 +24,18 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
   const { user, logout, switchDemoRole, isAdmin, isManager } = useAuth();
+  const { totalUnreadMessages } = useNotifications();
 
   const navigationItems = [
     { name: 'لوحة التحكم', href: '/dashboard', icon: LayoutDashboard, visible: true },
-    { name: 'صندوق المحادثات', href: '/inbox', icon: Inbox, badge: 'موحد', visible: true },
+    {
+      name: 'صندوق المحادثات',
+      href: '/inbox',
+      icon: Inbox,
+      badge: totalUnreadMessages > 0 ? String(totalUnreadMessages > 99 ? '99+' : totalUnreadMessages) : 'موحد',
+      isAlertBadge: totalUnreadMessages > 0,
+      visible: true,
+    },
     { name: 'العملاء والـ Leads', href: '/customers', icon: Users, visible: true },
     { name: 'مسار المبيعات', href: '/pipeline', icon: GitBranch, visible: true },
     { name: 'فريق العمل', href: '/employees', icon: UserCheck, visible: isAdmin || isManager },
@@ -97,7 +106,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
                   <span>{item.name}</span>
                 </div>
                 {item.badge && (
-                  <span className="text-[10px] bg-brand-500/30 text-brand-300 border border-brand-400/30 px-2 py-0.5 rounded-full">
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                      (item as any).isAlertBadge
+                        ? 'bg-red-500 text-white animate-pulse shadow-sm shadow-red-500/40'
+                        : 'bg-brand-500/30 text-brand-300 border border-brand-400/30'
+                    }`}
+                  >
                     {item.badge}
                   </span>
                 )}

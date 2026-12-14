@@ -29,6 +29,7 @@ import { AutoAssignmentService, DEFAULT_ASSIGNMENT_SETTINGS } from '../../servic
 import type { AutoAssignmentSettings } from '../../types/settings.types';
 import { MessengerService } from '../../services/channels/messenger.service';
 import { WapilotService } from '../../services/channels/wapilot.service';
+import { NotificationService } from '../../services/notifications/NotificationService';
 import type { ChannelAccount } from '../../types/channel.types';
 import { InstallPwaButton } from '../../components/pwa/InstallPwaButton';
 
@@ -139,9 +140,12 @@ export const SettingsPage: React.FC = () => {
     setSaveSuccessMessage('تم حفظ بيانات المنشأة ومواعيد العمل بنجاح!');
   };
 
-  const handleSaveNotifications = (e: React.FormEvent) => {
+  const handleSaveNotifications = async (e: React.FormEvent) => {
     e.preventDefault();
-    localStorage.setItem('omnicrm_notification_settings', JSON.stringify(notificationSettings));
+    NotificationService.savePreferences(notificationSettings);
+    if (notificationSettings.browserPush) {
+      await NotificationService.requestBrowserPermission();
+    }
     setSaveSuccessMessage('تم حفظ تفضيلات التنبيهات والإشعارات بنجاح!');
   };
 

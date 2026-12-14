@@ -29,7 +29,7 @@ import {
   RotateCcw,
   ChevronDown,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ChannelIcon } from '../../components/common/ChannelIcon';
 import { Badge } from '../../components/common/Badge';
 import { EmptyState } from '../../components/common/EmptyState';
@@ -64,6 +64,7 @@ interface StagedAttachment {
 
 export const InboxPage: React.FC = () => {
   const { user, isManager } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   // State
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -187,6 +188,26 @@ export const InboxPage: React.FC = () => {
 
     return () => unsubscribe();
   }, [selectedChannel, selectedStatus, assignmentScope, user]);
+
+  // Deep-link support: open a specific conversation when clicked from a Notification Toast / Bell / Desktop Alert (?conv=...)
+  useEffect(() => {
+    const targetConvId = searchParams.get('conv');
+    if (!targetConvId || conversations.length === 0) return;
+    const match = conversations.find((c) => c.id === targetConvId);
+    if (match) {
+      const unreadAtOpen = match.unreadCount || 0;
+      if (selectedConversation?.id !== match.id) {
+        setMessages([]);
+      }
+      setOpenedUnreadCount(unreadAtOpen);
+      setSelectedConversation(match);
+      setMobileTab('chat');
+      if (unreadAtOpen > 0) {
+        ConversationsService.markAsRead(match.id).catch(() => {});
+      }
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, conversations, selectedConversation?.id, setSearchParams]);
 
   // Real-time messages & customer details when conversation selected
   useEffect(() => {
@@ -1248,13 +1269,22 @@ export const InboxPage: React.FC = () => {
 
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between mb-1">
-                      <h4 className="font-bold text-xs text-slate-800 truncate">{conv.customerName}</h4>
-                      <span className="text-[10px] text-slate-400">
-                        {new Date(conv.lastMessageTimestamp).toLocaleTimeString('ar-SA', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
+                      <h4 className={`text-xs truncate ${conv.unreadCount > 0 ? 'font-extrabold text-slate-950' : 'font-bold text-slate-800'}`}>
+                        {conv.customerName}
+                      </h4>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {conv.unreadCount > 0 && (
+                          <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center shadow-xs">
+                            {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-slate-400">
+                          {new Date(conv.lastMessageTimestamp).toLocaleTimeString('ar-SA', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
                     </div>
                     <p className="text-xs text-slate-500 truncate mb-1">
                       {conv.lastMessageSnippet || 'بدأت محادثة جديدة'}
