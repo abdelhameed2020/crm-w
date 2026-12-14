@@ -27,6 +27,7 @@ import {
   History,
   ShieldCheck,
   RotateCcw,
+  ChevronDown,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { ChannelIcon } from '../../components/common/ChannelIcon';
@@ -88,6 +89,16 @@ export const InboxPage: React.FC = () => {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+
+  // Messenger-style smart scrolling & first-unread indicator
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const firstUnreadRef = useRef<HTMLDivElement | null>(null);
+  const hasInitialScrolledConvRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
+  const isNearBottomRef = useRef<boolean>(true);
+  const [showScrollToBottomBtn, setShowScrollToBottomBtn] = useState(false);
+  const [openedUnreadCount, setOpenedUnreadCount] = useState(0);
 
   // Helper to resolve employee name cleanly
   const getEmployeeSenderName = (msg: Message) => {
@@ -208,6 +219,79 @@ export const InboxPage: React.FC = () => {
       unsubscribeMessages();
     };
   }, [selectedConversation]);
+
+  // Compute first unread customer message ID when opening a conversation with unread messages
+  const firstUnreadMessageId = React.useMemo(() => {
+    if (openedUnreadCount <= 0 || messages.length === 0) return null;
+    const customerMessages = messages.filter((m) => m.senderType === 'customer');
+    if (customerMessages.length === 0) return null;
+    const idx = Math.max(0, customerMessages.length - openedUnreadCount);
+    return customerMessages[idx]?.id || null;
+  }, [openedUnreadCount, messages]);
+
+  const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    if (behavior === 'auto') {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+    isNearBottomRef.current = true;
+    setShowScrollToBottomBtn(false);
+  };
+
+  const handleMessagesScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const nearBottom = distanceFromBottom < 140;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollToBottomBtn(!nearBottom);
+  };
+
+  // Reset scroll tracking whenever switching to a different conversation
+  useEffect(() => {
+    hasInitialScrolledConvRef.current = null;
+    prevMsgCountRef.current = 0;
+    isNearBottomRef.current = true;
+    setShowScrollToBottomBtn(false);
+  }, [selectedConversation?.id]);
+
+  // Messenger-style smart scroll:
+  // 1) On opening a conversation: jump to first unread message if any, otherwise straight to latest message (bottom).
+  // 2) On subsequent new messages: auto-scroll if agent just sent a message or user is already near the bottom.
+  useEffect(() => {
+    const convId = selectedConversation?.id;
+    if (!convId || messages.length === 0) return;
+    // Wait until messages actually belong to the newly selected conversation (not stale from previous chat)
+    if (messages[0]?.conversationId !== convId) return;
+
+    const isInitialLoadForConv = hasInitialScrolledConvRef.current !== convId;
+
+    if (isInitialLoadForConv) {
+      hasInitialScrolledConvRef.current = convId;
+      prevMsgCountRef.current = messages.length;
+
+      requestAnimationFrame(() => {
+        if (firstUnreadRef.current) {
+          firstUnreadRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
+          handleMessagesScroll();
+        } else {
+          scrollToBottom('auto');
+        }
+      });
+      return;
+    }
+
+    if (messages.length > prevMsgCountRef.current) {
+      const latestMsg = messages[messages.length - 1];
+      if (latestMsg?.senderType === 'employee' || isNearBottomRef.current) {
+        requestAnimationFrame(() => scrollToBottom('smooth'));
+      }
+    }
+    prevMsgCountRef.current = messages.length;
+  }, [messages, selectedConversation?.id, firstUnreadMessageId]);
 
   // Real-time customer notes subscription
   useEffect(() => {
@@ -1130,8 +1214,16 @@ export const InboxPage: React.FC = () => {
                 <div
                   key={conv.id}
                   onClick={() => {
+                    const unreadAtOpen = conv.unreadCount || 0;
+                    if (selectedConversation?.id !== conv.id) {
+                      setMessages([]);
+                    }
+                    setOpenedUnreadCount(unreadAtOpen);
                     setSelectedConversation(conv);
                     setMobileTab('chat');
+                    if (unreadAtOpen > 0) {
+                      ConversationsService.markAsRead(conv.id).catch(() => {});
+                    }
                   }}
                   className={`p-3.5 cursor-pointer transition-colors flex items-start gap-3 hover:bg-slate-50 ${
                     selectedConversation?.id === conv.id ? 'bg-brand-50/70 border-r-4 border-brand-600' : ''
@@ -1329,28 +1421,48 @@ export const InboxPage: React.FC = () => {
               </div>
 
               {/* Chat Messages Stream */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-3">
-                {messages.length === 0 ? (
-                  <div className="h-full flex items-center justify-center">
-                    <p className="text-xs text-slate-400 bg-white px-4 py-2 rounded-xl border border-slate-200 shadow-sm">
-                      لا توجد رسائل سابقة في هذه المحادثة
-                    </p>
-                  </div>
-                ) : (
-                  messages.map((msg) => {
-                    const isOutgoing = msg.senderType === 'employee';
-                    const mediaItem = msg.media?.[0];
-                    const mediaUrl = msg.mediaUrl || mediaItem?.url;
-                    const isImage = msg.messageType === 'image' || mediaItem?.type === 'image' || (mediaUrl && mediaUrl.match(/\.(jpeg|jpg|png|webp|gif)/i));
-                    const isDocument = msg.messageType === 'document' || mediaItem?.type === 'document';
-                    const isAudio = msg.messageType === 'audio' || mediaItem?.type === 'audio';
-                    const isVideo = msg.messageType === 'video' || mediaItem?.type === 'video';
+              <div className="flex-1 relative overflow-hidden flex flex-col">
+                <div
+                  ref={messagesContainerRef}
+                  onScroll={handleMessagesScroll}
+                  className="flex-1 overflow-y-auto p-4 space-y-3"
+                >
+                  {messages.length === 0 ? (
+                    <div className="h-full flex items-center justify-center">
+                      <p className="text-xs text-slate-400 bg-white px-4 py-2 rounded-xl border border-slate-200 shadow-sm">
+                        لا توجد رسائل سابقة في هذه المحادثة
+                      </p>
+                    </div>
+                  ) : (
+                    messages.map((msg) => {
+                      const isOutgoing = msg.senderType === 'employee';
+                      const isFirstUnread = msg.id === firstUnreadMessageId;
+                      const mediaItem = msg.media?.[0];
+                      const mediaUrl = msg.mediaUrl || mediaItem?.url;
+                      const isImage = msg.messageType === 'image' || mediaItem?.type === 'image' || (mediaUrl && mediaUrl.match(/\.(jpeg|jpg|png|webp|gif)/i));
+                      const isDocument = msg.messageType === 'document' || mediaItem?.type === 'document';
+                      const isAudio = msg.messageType === 'audio' || mediaItem?.type === 'audio';
+                      const isVideo = msg.messageType === 'video' || mediaItem?.type === 'video';
 
-                    return (
-                      <div
-                        key={msg.id}
-                        className={`flex flex-col group ${isOutgoing ? 'items-end' : 'items-start'}`}
-                      >
+                      return (
+                        <React.Fragment key={msg.id}>
+                          {isFirstUnread && (
+                            <div
+                              ref={firstUnreadRef}
+                              className="flex items-center gap-3 my-3 select-none"
+                            >
+                              <div className="flex-1 h-px bg-brand-300/80" />
+                              <span className="px-3 py-1 rounded-full bg-brand-50 border border-brand-200 text-brand-700 text-[11px] font-bold shadow-xs">
+                                {openedUnreadCount === 1
+                                  ? 'رسالة واحدة غير مقروءة'
+                                  : `${openedUnreadCount} رسائل غير مقروءة`}
+                              </span>
+                              <div className="flex-1 h-px bg-brand-300/80" />
+                            </div>
+                          )}
+                          <div
+                            className={`flex flex-col group ${isOutgoing ? 'items-end' : 'items-start'}`}
+                          >
                         <div className={`flex items-center gap-1.5 max-w-[85%] ${isOutgoing ? 'flex-row' : 'flex-row-reverse'}`}>
                           {/* Quick Reply Button on Hover */}
                           <button
@@ -1426,6 +1538,11 @@ export const InboxPage: React.FC = () => {
                                   src={mediaUrl}
                                   alt={msg.content || 'صورة'}
                                   onClick={() => setActiveLightboxUrl(mediaUrl)}
+                                  onLoad={() => {
+                                    if (isNearBottomRef.current && !firstUnreadRef.current) {
+                                      scrollToBottom('auto');
+                                    }
+                                  }}
                                   className="max-h-72 w-auto object-cover rounded-xl hover:opacity-95 transition-opacity"
                                   loading="lazy"
                                 />
@@ -1535,9 +1652,25 @@ export const InboxPage: React.FC = () => {
                             </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })
+                          </div>
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Floating Jump-to-Latest-Message Button (Messenger Style) */}
+                {showScrollToBottomBtn && (
+                  <button
+                    type="button"
+                    onClick={() => scrollToBottom('smooth')}
+                    className="absolute bottom-3 left-4 z-20 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 shadow-lg text-xs font-semibold transition-all cursor-pointer"
+                    title="الانتقال إلى أحدث رسالة"
+                  >
+                    <ChevronDown className="w-4 h-4 text-brand-600" />
+                    <span>أحدث الرسائل</span>
+                  </button>
                 )}
               </div>
 
