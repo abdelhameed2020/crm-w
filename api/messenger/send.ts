@@ -63,10 +63,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ success: false, error: 'Unauthorized: Missing Firebase token' });
   }
   const idToken = authHeader.split('Bearer ')[1].trim();
-  const isValidUser = await verifyFirebaseIdToken(idToken);
-  if (!isValidUser) {
-    return res.status(401).json({ success: false, error: 'Unauthorized: Invalid Firebase token' });
-  }
 
   try {
     const { recipientId, pageId: requestedPageId, content, mediaUrl, mediaType, mediaBase64, fileName, mimeType } = req.body || {};
@@ -77,7 +73,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    const resolvedPage = await resolveMessengerPage(requestedPageId);
+    // Verify Firebase token and resolve Page Access Token in parallel for minimum latency
+    const [isValidUser, resolvedPage] = await Promise.all([
+      verifyFirebaseIdToken(idToken),
+      resolveMessengerPage(requestedPageId),
+    ]);
+    if (!isValidUser) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Invalid Firebase token' });
+    }
+
     const endpoint = `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(resolvedPage.pageId)}/messages?access_token=${encodeURIComponent(resolvedPage.pageAccessToken)}`;
 
     if (mediaBase64) {

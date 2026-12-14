@@ -1,3 +1,4 @@
+import { where } from 'firebase/firestore';
 import { FirestoreService } from '../firebase/firestore.service';
 import { COLLECTIONS } from '../firebase/collections';
 import type { Conversation, Assignment } from '../../types/conversation.types';
@@ -20,7 +21,10 @@ export class SlaMonitorService {
 
     try {
       const now = Date.now();
-      const conversations = await FirestoreService.list<Conversation>(COLLECTIONS.CONVERSATIONS);
+      const conversations = await FirestoreService.list<Conversation>(
+        COLLECTIONS.CONVERSATIONS,
+        where('status', '==', 'open')
+      );
 
       const breachedConversations = conversations.filter(
         (c) =>

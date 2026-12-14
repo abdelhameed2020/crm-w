@@ -198,7 +198,15 @@ export async function upsertFirestoreDoc(
   return true;
 }
 
+const verifiedTokenCache = new Map<string, number>();
+const VERIFIED_TOKEN_TTL_MS = 5 * 60 * 1000;
+
 export async function verifyFirebaseIdToken(idToken: string): Promise<boolean> {
+  const cachedUntil = verifiedTokenCache.get(idToken);
+  if (cachedUntil && cachedUntil > Date.now()) {
+    return true;
+  }
+
   const apiKey = process.env.VITE_FIREBASE_API_KEY;
   if (!apiKey || apiKey.includes('your_')) {
     return true; // Skip check only if API key env is not set
@@ -214,7 +222,14 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<boolean> {
     );
     if (!res.ok) return false;
     const data: any = await res.json();
-    return Array.isArray(data.users) && data.users.length > 0;
+    const valid = Array.isArray(data.users) && data.users.length > 0;
+    if (valid) {
+      if (verifiedTokenCache.size > 200) {
+        verifiedTokenCache.clear();
+      }
+      verifiedTokenCache.set(idToken, Date.now() + VERIFIED_TOKEN_TTL_MS);
+    }
+    return valid;
   } catch {
     return false;
   }

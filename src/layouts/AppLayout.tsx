@@ -18,7 +18,7 @@ export const AppLayout: React.FC = () => {
       processGatewaySync();
     }, 4000);
 
-    // 2. Sync Facebook Messenger Inbox periodically (works via Vercel server API or local browser credentials)
+    // 2. Sync Facebook Messenger Inbox periodically as a safety net (real-time delivery handled by Meta Webhook)
     const runMessengerSync = () => {
       MessengerService.syncPageInbox({
         limitConversations: 15,
@@ -27,10 +27,10 @@ export const AppLayout: React.FC = () => {
         console.warn('Background Messenger sync warning:', err);
       });
     };
-    runMessengerSync();
-    const messengerTimer = setInterval(runMessengerSync, 20000);
+    const messengerInitialTimer = setTimeout(runMessengerSync, 3000);
+    const messengerTimer = setInterval(runMessengerSync, 45000);
 
-    // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 10 seconds)
+    // 3. First Response SLA Monitor & Waiting Queue Auto-Assignment periodically (every 30 seconds)
     const runSlaAndQueue = async () => {
       try {
         await SlaMonitorService.checkAndEscalateBreachedConversations();
@@ -40,12 +40,14 @@ export const AppLayout: React.FC = () => {
       }
     };
 
-    runSlaAndQueue();
-    const slaTimer = setInterval(runSlaAndQueue, 10000);
+    const slaInitialTimer = setTimeout(runSlaAndQueue, 5000);
+    const slaTimer = setInterval(runSlaAndQueue, 30000);
 
     return () => {
       clearInterval(syncTimer);
+      clearTimeout(messengerInitialTimer);
       clearInterval(messengerTimer);
+      clearTimeout(slaInitialTimer);
       clearInterval(slaTimer);
     };
   }, []);

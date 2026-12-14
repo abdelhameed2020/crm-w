@@ -38,16 +38,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ success: false, error: 'Unauthorized: Missing Firebase token' });
   }
   const idToken = authHeader.split('Bearer ')[1].trim();
-  const isValidUser = await verifyFirebaseIdToken(idToken);
-  if (!isValidUser) {
-    return res.status(401).json({ success: false, error: 'Unauthorized: Invalid Firebase token' });
-  }
 
   try {
     const limitConversations = Math.min(50, Math.max(1, Number(req.body?.limitConversations) || 25));
+    const messagesPerThread = limitConversations <= 15 ? 10 : 25;
 
-    // Resolve Page ID, Page Name, and dedicated Page Access Token (works with System User or Page token)
-    const resolvedPage = await resolveMessengerPage();
+    // Verify Firebase token and resolve Page Access Token in parallel
+    const [isValidUser, resolvedPage] = await Promise.all([
+      verifyFirebaseIdToken(idToken),
+      resolveMessengerPage(),
+    ]);
+    if (!isValidUser) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: Invalid Firebase token' });
+    }
+
     const pageId = resolvedPage.pageId;
     const pageName = resolvedPage.pageName;
     const effectivePageToken = resolvedPage.pageAccessToken;
@@ -56,14 +60,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       'id',
       'updated_time',
       'participants',
-      'messages.limit(25){id,message,created_time,from,to,attachments{id,mime_type,name,size,image_data,video_data,file_url},sticker,shares}',
+      `messages.limit(${messagesPerThread}){id,message,created_time,from,to,attachments{id,mime_type,name,size,image_data,video_data,file_url},sticker,shares}`,
     ].join(',');
 
     const minimalFields = [
       'id',
       'updated_time',
       'participants',
-      'messages.limit(25){id,message,created_time,from}',
+      `messages.limit(${messagesPerThread}){id,message,created_time,from}`,
     ].join(',');
 
     const buildUrl = (fields: string) =>
@@ -103,187 +107,207 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let importedConversations = 0;
     let importedMessages = 0;
 
-    for (const thread of threads) {
-      try {
-        const participants: any[] = thread.participants?.data || [];
-        const customerParticipant =
-          participants.find((p) => String(p.id) !== pageId) || participants[0];
-        if (!customerParticipant?.id || String(customerParticipant.id) === pageId) continue;
+    // Process threads in parallel and short-circuit unchanged conversations immediately
+    await Promise.all(
+      threads.map(async (thread) => {
+        try {
+          const participants: any[] = thread.participants?.data || [];
+          const customerParticipant =
+            participants.find((p) => String(p.id) !== pageId) || participants[0];
+          if (!customerParticipant?.id || String(customerParticipant.id) === pageId) return;
 
-        const psid = String(customerParticipant.id);
-        const customerName = String(customerParticipant.name || `عميل ماسنجر (${psid.slice(-4)})`);
-        const customerId = `cust_fb_${psid}`;
-        const convId = `conv_fb_${psid}`;
+          const psid = String(customerParticipant.id);
+          const customerName = String(customerParticipant.name || `عميل ماسنجر (${psid.slice(-4)})`);
+          const customerId = `cust_fb_${psid}`;
+          const convId = `conv_fb_${psid}`;
 
-        const rawMessages: any[] = Array.isArray(thread.messages?.data)
-          ? [...thread.messages.data].reverse()
-          : [];
+          const rawMessages: any[] = Array.isArray(thread.messages?.data)
+            ? [...thread.messages.data].reverse()
+            : [];
 
-        const latestMsg = rawMessages[rawMessages.length - 1];
-        const latestTs = latestMsg?.created_time
-          ? new Date(latestMsg.created_time).getTime()
-          : thread.updated_time
-          ? new Date(thread.updated_time).getTime()
-          : Date.now();
-        const latestSenderIsCustomer = latestMsg
-          ? String(latestMsg.from?.id || '') !== pageId
-          : true;
-        const latestSnippet =
-          (latestMsg?.message && String(latestMsg.message).trim()) ||
-          (latestMsg?.sticker ? '[ملصق]' : '') ||
-          (latestMsg?.attachments?.data?.length ? '[مرفق من ماسنجر]' : '') ||
-          'محادثة ماسنجر';
+          const latestMsg = rawMessages[rawMessages.length - 1];
+          const latestTs = latestMsg?.created_time
+            ? new Date(latestMsg.created_time).getTime()
+            : thread.updated_time
+            ? new Date(thread.updated_time).getTime()
+            : Date.now();
 
-        const existingCustomer = await getFirestoreDoc('customers', customerId);
-        if (!existingCustomer) {
-          await upsertFirestoreDoc('customers', customerId, {
-            id: customerId,
-            name: customerName,
-            leadStatus: 'new',
-            tags: ['ماسنجر'],
-            sourceChannel: 'messenger',
-            notesCount: 0,
-            dealsCount: 0,
-            dealsTotalValue: 0,
-            customFields: { messengerPsid: psid, pageId },
-            createdAt: latestTs,
-            updatedAt: latestTs,
-            lastContactedAt: latestTs,
-          });
-        }
+          // Check existing conversation FIRST — skip unchanged threads immediately (0 extra reads!)
+          const existingConv = await getFirestoreDoc('conversations', convId);
+          const existingLastTs = Number(existingConv?.lastMessageTimestamp) || 0;
+          if (existingConv && existingLastTs >= latestTs && existingConv.metadata?.messengerPsid) {
+            return;
+          }
 
-        let newCustomerMsgs = 0;
-        let newMsgs = 0;
+          const latestSenderIsCustomer = latestMsg
+            ? String(latestMsg.from?.id || '') !== pageId
+            : true;
+          const latestSnippet =
+            (latestMsg?.message && String(latestMsg.message).trim()) ||
+            (latestMsg?.sticker ? '[ملصق]' : '') ||
+            (latestMsg?.attachments?.data?.length ? '[مرفق من ماسنجر]' : '') ||
+            'محادثة ماسنجر';
 
-        for (const m of rawMessages) {
-          if (!m.id) continue;
-          const rawMid = String(m.id);
-          const sanitizedMid = rawMid.replace(/[^a-zA-Z0-9_-]/g, '_');
-          const msgId = `msg_fb_${sanitizedMid}`;
-
-          const existingMsg = await getFirestoreDoc('messages', msgId);
-          if (existingMsg) continue;
-
-          const isPageSender = String(m.from?.id || '') === pageId;
-          const msgTs = m.created_time ? new Date(m.created_time).getTime() : latestTs;
-
-          const attachmentsData: any[] = m.attachments?.data || [];
-          const mediaList: any[] = [];
-          let messageType = 'text';
-
-          for (const att of attachmentsData) {
-            const mime = String(att.mime_type || '');
-            const mediaUrl = att.image_data?.url || att.video_data?.url || att.file_url || '';
-            if (!mediaUrl) continue;
-
-            let mType = 'document';
-            if (mime.startsWith('image/') || att.image_data) mType = 'image';
-            else if (mime.startsWith('video/') || att.video_data) mType = 'video';
-            else if (mime.startsWith('audio/')) mType = 'audio';
-
-            if (mediaList.length === 0) messageType = mType;
-            mediaList.push({
-              url: mediaUrl,
-              type: mType,
-              ...(att.name ? { fileName: att.name } : {}),
-              ...(att.size ? { fileSize: att.size } : {}),
-              ...(mime ? { mimeType: mime } : {}),
+          const existingCustomer = await getFirestoreDoc('customers', customerId);
+          if (!existingCustomer) {
+            await upsertFirestoreDoc('customers', customerId, {
+              id: customerId,
+              name: customerName,
+              leadStatus: 'new',
+              tags: ['ماسنجر'],
+              sourceChannel: 'messenger',
+              notesCount: 0,
+              dealsCount: 0,
+              dealsTotalValue: 0,
+              customFields: { messengerPsid: psid, pageId },
+              createdAt: latestTs,
+              updatedAt: latestTs,
+              lastContactedAt: latestTs,
             });
           }
 
-          if (mediaList.length === 0 && typeof m.sticker === 'string' && m.sticker.startsWith('http')) {
-            messageType = 'image';
-            mediaList.push({ url: m.sticker, type: 'image', fileName: 'sticker.png' });
+          // Only inspect messages that could actually be newer than existingLastTs
+          const candidateMessages = existingConv
+            ? rawMessages.filter((m) => {
+                const msgTs = m.created_time ? new Date(m.created_time).getTime() : latestTs;
+                return msgTs >= existingLastTs - 10_000;
+              })
+            : rawMessages;
+
+          let newCustomerMsgs = 0;
+          let newMsgs = 0;
+
+          await Promise.all(
+            candidateMessages.map(async (m) => {
+              if (!m.id) return;
+              const rawMid = String(m.id);
+              const sanitizedMid = rawMid.replace(/[^a-zA-Z0-9_-]/g, '_');
+              const msgId = `msg_fb_${sanitizedMid}`;
+
+              const existingMsg = await getFirestoreDoc('messages', msgId);
+              if (existingMsg) return;
+
+              const isPageSender = String(m.from?.id || '') === pageId;
+              const msgTs = m.created_time ? new Date(m.created_time).getTime() : latestTs;
+
+              const attachmentsData: any[] = m.attachments?.data || [];
+              const mediaList: any[] = [];
+              let messageType = 'text';
+
+              for (const att of attachmentsData) {
+                const mime = String(att.mime_type || '');
+                const mediaUrl = att.image_data?.url || att.video_data?.url || att.file_url || '';
+                if (!mediaUrl) continue;
+
+                let mType = 'document';
+                if (mime.startsWith('image/') || att.image_data) mType = 'image';
+                else if (mime.startsWith('video/') || att.video_data) mType = 'video';
+                else if (mime.startsWith('audio/')) mType = 'audio';
+
+                if (mediaList.length === 0) messageType = mType;
+                mediaList.push({
+                  url: mediaUrl,
+                  type: mType,
+                  ...(att.name ? { fileName: att.name } : {}),
+                  ...(att.size ? { fileSize: att.size } : {}),
+                  ...(mime ? { mimeType: mime } : {}),
+                });
+              }
+
+              if (mediaList.length === 0 && typeof m.sticker === 'string' && m.sticker.startsWith('http')) {
+                messageType = 'image';
+                mediaList.push({ url: m.sticker, type: 'image', fileName: 'sticker.png' });
+              }
+
+              const content =
+                (m.message && String(m.message).trim()) ||
+                (messageType === 'image'
+                  ? m.sticker
+                    ? '[ملصق]'
+                    : '[صورة]'
+                  : messageType === 'video'
+                  ? '[فيديو]'
+                  : messageType === 'audio'
+                  ? '[رسالة صوتية]'
+                  : mediaList.length > 0
+                  ? '[ملف من ماسنجر]'
+                  : '[رسالة ماسنجر]');
+
+              const ok = await upsertFirestoreDoc('messages', msgId, {
+                id: msgId,
+                conversationId: convId,
+                customerId,
+                channel: 'messenger',
+                senderType: isPageSender ? 'employee' : 'customer',
+                senderId: String(m.from?.id || (isPageSender ? pageId : psid)),
+                senderName: String(m.from?.name || (isPageSender ? pageName : customerName)),
+                content,
+                messageType,
+                ...(mediaList.length > 0 ? { media: mediaList, mediaUrl: mediaList[0].url } : {}),
+                status: isPageSender ? 'sent' : 'delivered',
+                timestamp: msgTs,
+                externalMessageId: rawMid,
+              });
+
+              if (ok) {
+                importedMessages += 1;
+                newMsgs += 1;
+                if (!isPageSender) newCustomerMsgs += 1;
+              }
+            })
+          );
+
+          if (!existingConv) {
+            await upsertFirestoreDoc('conversations', convId, {
+              id: convId,
+              customerId,
+              customerName: existingCustomer?.name || customerName,
+              channel: 'messenger',
+              channelAccountId: pageId,
+              status: 'open',
+              priority: 'normal',
+              unreadCount: latestSenderIsCustomer ? Math.max(1, newCustomerMsgs) : 0,
+              lastMessageSnippet: latestSnippet,
+              lastMessageTimestamp: latestTs,
+              lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
+              tags: ['messenger'],
+              queueStatus: 'waiting_for_agent',
+              metadata: {
+                messengerPsid: psid,
+                fbThreadId: thread.id,
+                pageId,
+                pageName,
+              },
+              createdAt: latestTs,
+              updatedAt: latestTs,
+            });
+            importedConversations += 1;
+          } else if (newMsgs > 0 || latestTs > existingLastTs) {
+            await upsertFirestoreDoc('conversations', convId, {
+              lastMessageSnippet: latestSnippet,
+              lastMessageTimestamp: Math.max(latestTs, existingLastTs),
+              lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
+              ...(newCustomerMsgs > 0
+                ? {
+                    status: 'open',
+                    unreadCount: (Number(existingConv.unreadCount) || 0) + newCustomerMsgs,
+                  }
+                : {}),
+              metadata: {
+                ...(existingConv.metadata || {}),
+                messengerPsid: psid,
+                fbThreadId: thread.id,
+                pageId,
+                pageName,
+              },
+              updatedAt: Date.now(),
+            });
           }
-
-          const content =
-            (m.message && String(m.message).trim()) ||
-            (messageType === 'image'
-              ? m.sticker
-                ? '[ملصق]'
-                : '[صورة]'
-              : messageType === 'video'
-              ? '[فيديو]'
-              : messageType === 'audio'
-              ? '[رسالة صوتية]'
-              : mediaList.length > 0
-              ? '[ملف من ماسنجر]'
-              : '[رسالة ماسنجر]');
-
-          const ok = await upsertFirestoreDoc('messages', msgId, {
-            id: msgId,
-            conversationId: convId,
-            customerId,
-            channel: 'messenger',
-            senderType: isPageSender ? 'employee' : 'customer',
-            senderId: String(m.from?.id || (isPageSender ? pageId : psid)),
-            senderName: String(m.from?.name || (isPageSender ? pageName : customerName)),
-            content,
-            messageType,
-            ...(mediaList.length > 0 ? { media: mediaList, mediaUrl: mediaList[0].url } : {}),
-            status: isPageSender ? 'sent' : 'delivered',
-            timestamp: msgTs,
-            externalMessageId: rawMid,
-          });
-
-          if (ok) {
-            importedMessages += 1;
-            newMsgs += 1;
-            if (!isPageSender) newCustomerMsgs += 1;
-          }
+        } catch (err) {
+          console.error('[MessengerServerSync] Thread sync error:', err);
         }
-
-        const existingConv = await getFirestoreDoc('conversations', convId);
-        if (!existingConv) {
-          await upsertFirestoreDoc('conversations', convId, {
-            id: convId,
-            customerId,
-            customerName: existingCustomer?.name || customerName,
-            channel: 'messenger',
-            channelAccountId: pageId,
-            status: 'open',
-            priority: 'normal',
-            unreadCount: latestSenderIsCustomer ? Math.max(1, newCustomerMsgs) : 0,
-            lastMessageSnippet: latestSnippet,
-            lastMessageTimestamp: latestTs,
-            lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
-            tags: ['messenger'],
-            queueStatus: 'waiting_for_agent',
-            metadata: {
-              messengerPsid: psid,
-              fbThreadId: thread.id,
-              pageId,
-              pageName,
-            },
-            createdAt: latestTs,
-            updatedAt: latestTs,
-          });
-          importedConversations += 1;
-        } else if (newMsgs > 0 || latestTs > (Number(existingConv.lastMessageTimestamp) || 0)) {
-          await upsertFirestoreDoc('conversations', convId, {
-            lastMessageSnippet: latestSnippet,
-            lastMessageTimestamp: Math.max(latestTs, Number(existingConv.lastMessageTimestamp) || 0),
-            lastMessageSenderType: latestSenderIsCustomer ? 'customer' : 'employee',
-            ...(newCustomerMsgs > 0
-              ? {
-                  status: 'open',
-                  unreadCount: (Number(existingConv.unreadCount) || 0) + newCustomerMsgs,
-                }
-              : {}),
-            metadata: {
-              ...(existingConv.metadata || {}),
-              messengerPsid: psid,
-              fbThreadId: thread.id,
-              pageId,
-              pageName,
-            },
-            updatedAt: Date.now(),
-          });
-        }
-      } catch (err) {
-        console.error('[MessengerServerSync] Thread sync error:', err);
-      }
-    }
+      })
+    );
 
     return res.status(200).json({
       success: true,

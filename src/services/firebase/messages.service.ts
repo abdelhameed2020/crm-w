@@ -62,18 +62,18 @@ export class MessagesService {
   }
 
   /**
-   * Send a new message record into Firestore
+   * Send a new message record into Firestore (writes message & conversation snippet in parallel)
    */
   static async createMessage(message: Message): Promise<void> {
-    await FirestoreService.set<Message>(COLLECTIONS.MESSAGES, message.id, message);
-
-    // Also update conversation snippet and timestamp
-    await FirestoreService.update(COLLECTIONS.CONVERSATIONS, message.conversationId, {
-      lastMessageSnippet: message.content,
-      lastMessageTimestamp: message.timestamp,
-      lastMessageSenderType: message.senderType,
-      updatedAt: Date.now(),
-    });
+    await Promise.all([
+      FirestoreService.set<Message>(COLLECTIONS.MESSAGES, message.id, message),
+      FirestoreService.update(COLLECTIONS.CONVERSATIONS, message.conversationId, {
+        lastMessageSnippet: message.content,
+        lastMessageTimestamp: message.timestamp,
+        lastMessageSenderType: message.senderType,
+        updatedAt: Date.now(),
+      }),
+    ]);
   }
 
   /**

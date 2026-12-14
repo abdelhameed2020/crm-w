@@ -8,7 +8,7 @@ export interface ResolvedMessengerPage {
 }
 
 let cachedPage: (ResolvedMessengerPage & { sourceToken: string; cachedAt: number }) | null = null;
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_TTL_MS = 30 * 60 * 1000;
 
 /**
  * Resolves a dedicated Facebook Page ID and Page Access Token from META_MESSENGER_PAGE_ACCESS_TOKEN.
@@ -18,17 +18,19 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
  */
 export async function resolveMessengerPage(preferredPageId?: string): Promise<ResolvedMessengerPage> {
   const rawToken = (process.env.META_MESSENGER_PAGE_ACCESS_TOKEN || '').trim();
-  const envPageId = (preferredPageId || process.env.META_MESSENGER_PAGE_ID || '').trim();
+  const cleanPreferred = (preferredPageId || '').trim();
+  const normalizedPreferred = cleanPreferred && cleanPreferred !== 'default' ? cleanPreferred : '';
+  const envPageId = normalizedPreferred || (process.env.META_MESSENGER_PAGE_ID || '').trim();
 
   if (!rawToken) {
     throw new Error('META_MESSENGER_PAGE_ACCESS_TOKEN is not configured on Vercel server');
   }
 
+  // Reuse cached Page ID & Page Access Token immediately for the same source token
   if (
     cachedPage &&
     cachedPage.sourceToken === rawToken &&
-    Date.now() - cachedPage.cachedAt < CACHE_TTL_MS &&
-    (!preferredPageId || cachedPage.pageId === preferredPageId.trim())
+    Date.now() - cachedPage.cachedAt < CACHE_TTL_MS
   ) {
     return {
       pageId: cachedPage.pageId,

@@ -49,7 +49,6 @@ import { processGatewaySync } from '../../services/channels/gatewaySyncWorker';
 import { GatewayApiClient } from '../../services/channels/gatewayApiClient';
 import { MessengerService } from '../../services/channels/messenger.service';
 import { AutoAssignmentService } from '../../services/assignment/AutoAssignmentService';
-import { SlaMonitorService } from '../../services/assignment/SlaMonitorService';
 import { useAuth } from '../../hooks/useAuth';
 
 interface StagedAttachment {
@@ -138,30 +137,8 @@ export const InboxPage: React.FC = () => {
   const [editCustomerLeadStatus, setEditCustomerLeadStatus] = useState<LeadStatus>('new');
   const [isSavingCustomer, setIsSavingCustomer] = useState(false);
 
-  // Background sync worker for inbound WhatsApp gateway messages
-  useEffect(() => {
-    processGatewaySync();
-    const timer = setInterval(() => {
-      processGatewaySync();
-    }, 4000);
-    return () => clearInterval(timer);
-  }, []);
-
-  // Background First Response SLA Monitoring & Queue processing (Every 15s)
-  useEffect(() => {
-    const runSlaChecks = async () => {
-      try {
-        await SlaMonitorService.checkAndEscalateBreachedConversations();
-        await AutoAssignmentService.processWaitingQueue();
-      } catch (err) {
-        console.warn('SLA/Queue monitor check failed:', err);
-      }
-    };
-
-    runSlaChecks();
-    const slaTimer = setInterval(runSlaChecks, 15000);
-    return () => clearInterval(slaTimer);
-  }, []);
+  // Note: Background WhatsApp Gateway Sync, Messenger Sync, and SLA Monitoring
+  // are already managed globally by AppLayout.tsx (no duplicate intervals needed here).
 
   // Real-time employees subscription
   useEffect(() => {
@@ -596,22 +573,56 @@ export const InboxPage: React.FC = () => {
     };
 
     try {
-      await MessagesService.createMessage(newMessage);
+      const createPromise = MessagesService.createMessage(newMessage);
 
       if (selectedConversation.channel === 'whatsapp' || selectedConversation.channel === 'messenger') {
-        await dispatchChannelText(newMessage.id, selectedConversation, recipientId, currentInput);
+        // Dispatch to external channel IMMEDIATELY in parallel with Firestore persistence (zero Firestore bottleneck)
+        const deliveryPromise = channelManager
+          .sendMessage(
+            {
+              id: accountId,
+              type: selectedConversation.channel,
+              name: selectedConversation.channel === 'messenger' ? 'Facebook Messenger' : 'WhatsApp Account',
+              identifier: selectedConversation.channel === 'messenger' ? accountId : recipientId,
+              status: 'connected',
+              isActive: true,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+            {
+              recipientId,
+              content: currentInput,
+            }
+          )
+          .catch((gwErr: unknown) => ({
+            success: false as const,
+            error: gwErr instanceof Error ? gwErr.message : 'تعذر الاتصال بخادم القناة',
+          }));
+
+        const [, delivery] = await Promise.all([createPromise, deliveryPromise]);
+
+        if (delivery.success) {
+          setSendError(null);
+          MessagesService.updateMessageStatus(newMessage.id, 'sent', delivery.externalMessageId).catch((err) => {
+            console.warn('Failed updating sent status:', err);
+          });
+        } else {
+          const reason = delivery.error || 'تعذر تسليم الرسالة عبر القناة المختارة';
+          console.warn('Channel delivery failed:', reason);
+          setSendError(reason);
+          MessagesService.updateMessageStatus(newMessage.id, 'failed').catch(() => {});
+        }
       } else {
+        await createPromise;
         setTimeout(() => {
           MessagesService.updateMessageStatus(newMessage.id, 'sent');
         }, 500);
       }
 
       if (user?.id) {
-        try {
-          await AutoAssignmentService.recordAgentFirstResponse(selectedConversation.id, user.id);
-        } catch (slaErr) {
+        AutoAssignmentService.recordAgentFirstResponse(selectedConversation.id, user.id).catch((slaErr) => {
           console.warn('Failed recording first response SLA:', slaErr);
-        }
+        });
       }
     } catch (err: unknown) {
       const reason = err instanceof Error ? err.message : 'تعذر حفظ أو إرسال الرسالة';
