@@ -49,6 +49,7 @@ import { channelManager } from '../../services/channels/ChannelManager';
 import { processGatewaySync } from '../../services/channels/gatewaySyncWorker';
 import { GatewayApiClient } from '../../services/channels/gatewayApiClient';
 import { MessengerService } from '../../services/channels/messenger.service';
+import { WapilotService } from '../../services/channels/wapilot.service';
 import { AutoAssignmentService } from '../../services/assignment/AutoAssignmentService';
 import { useAuth } from '../../hooks/useAuth';
 
@@ -581,11 +582,16 @@ export const InboxPage: React.FC = () => {
     if (selectedConversation.channel === 'messenger') {
       recipientId = resolveMessengerRecipientId(selectedConversation, activeCustomer);
     } else {
-      recipientId = selectedConversation.customerPhone || activeCustomer?.phone || '';
-      if (recipientId.replace(/[^\d]/g, '').length > 13) {
-        const resolved = await GatewayApiClient.resolvePhone(recipientId);
-        if (resolved && resolved !== recipientId) {
-          recipientId = resolved;
+      const wapilotChatId = selectedConversation.metadata?.wapilotChatId;
+      if (typeof wapilotChatId === 'string' && wapilotChatId.trim()) {
+        recipientId = wapilotChatId.trim();
+      } else {
+        recipientId = selectedConversation.customerPhone || activeCustomer?.phone || '';
+        if (recipientId.replace(/[^\d]/g, '').length > 13 && !WapilotService.isActiveForOutbound()) {
+          const resolved = await GatewayApiClient.resolvePhone(recipientId);
+          if (resolved && resolved !== recipientId) {
+            recipientId = resolved;
+          }
         }
       }
     }

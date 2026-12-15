@@ -27,10 +27,15 @@ export interface WapilotInstanceItem {
 function normalizePhoneForWapilot(rawPhone: string): string {
   const raw = String(rawPhone || '').trim();
   if (!raw) return '';
-  if (raw.includes('@')) return raw.split('@')[0].replace(/[^\d]/g, '');
+  if (raw.includes('@')) {
+    const [left, domain] = raw.split('@');
+    const d = left.replace(/[^\d]/g, '');
+    return d ? `${d}@${domain.trim()}` : raw;
+  }
   let digits = raw.replace(/[^\d]/g, '');
   if (digits.startsWith('00')) digits = digits.slice(2);
   if (digits.length === 11 && digits.startsWith('01')) digits = `2${digits}`;
+  if (digits.length >= 14) return `${digits}@lid`;
   return digits;
 }
 

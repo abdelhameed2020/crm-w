@@ -132,7 +132,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({ received: true, ignored: true, reason: 'non_direct_chat' });
     }
 
-    const { cleanPhone, digits } = normalized;
+    // Check if WAHA/Baileys payload also carries a real phone number (SenderAlt / senderPn / remoteJidAlt) alongside @lid
+    const altPhoneRaw = String(
+      msgObj?._data?.Info?.SenderAlt ||
+        msgObj?._data?.key?.senderPn ||
+        msgObj?._data?.key?.remoteJidAlt ||
+        msgObj?.senderPn ||
+        msgObj?.phone ||
+        ''
+    );
+    const altNormalized =
+      rawChatId.includes('@lid') && altPhoneRaw && !altPhoneRaw.includes('@lid')
+        ? normalizePhoneFromChatId(altPhoneRaw)
+        : null;
+
+    const { cleanPhone, digits } = altNormalized || normalized;
+    const preservedWapilotChatId = altNormalized
+      ? `${altNormalized.digits}@c.us`
+      : rawChatId.includes('@')
+      ? rawChatId.trim()
+      : digits.length >= 14
+      ? `${digits}@lid`
+      : digits;
 
     const rawTimestamp = Number(msgObj?.timestamp || msgObj?.messageTimestamp || body?.timestamp || 0);
     const timestamp =
@@ -271,6 +292,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ...(existingConv?.metadata || {}),
         provider: 'wapilot',
         wapilotInstanceId: instanceId,
+        wapilotChatId: preservedWapilotChatId,
       },
       createdAt: existingConv?.createdAt || timestamp,
       updatedAt: timestamp,
@@ -302,7 +324,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       event,
       topKeys,
       rawChatId,
+      preservedWapilotChatId,
       parsedPhone: cleanPhone,
+      payloadKeys: msgObj && typeof msgObj === 'object' ? Object.keys(msgObj).slice(0, 15) : [],
       isFromMe,
       convOk,
       msgOk,

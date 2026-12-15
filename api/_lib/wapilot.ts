@@ -14,9 +14,15 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 export function normalizeWapilotChatId(phoneOrChatId: string): string {
   const raw = String(phoneOrChatId || '').trim();
   if (!raw) return '';
+
+  // Preserve explicit WhatsApp JID suffixes (@lid, @c.us, @s.whatsapp.net) verbatim!
   if (raw.includes('@')) {
-    return raw.split('@')[0].replace(/[^\d]/g, '');
+    const [left, domain] = raw.split('@');
+    const digits = left.replace(/[^\d]/g, '');
+    if (!digits) return raw;
+    return `${digits}@${domain.trim()}`;
   }
+
   let digits = raw.replace(/[^\d]/g, '');
   if (digits.startsWith('00')) {
     digits = digits.slice(2);
@@ -25,6 +31,13 @@ export function normalizeWapilotChatId(phoneOrChatId: string): string {
   if (digits.length === 11 && digits.startsWith('01')) {
     digits = `2${digits}`;
   }
+
+  // WhatsApp Linked IDs (LIDs) are 14–15+ digits (whereas real E.164 phone numbers are <= 13 digits).
+  // Sending a bare 14–15 digit LID without @lid causes WAPilot to route it as a fake phone number!
+  if (digits.length >= 14) {
+    return `${digits}@lid`;
+  }
+
   return digits;
 }
 

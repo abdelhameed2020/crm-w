@@ -95,44 +95,83 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           : '';
 
       let wpRes: Response;
+      let wpData: any = {};
+
+      const formatWapilotError = (data: any, status: number): string => {
+        const base = data?.message || data?.error || `WAPilot media send failed (HTTP ${status})`;
+        if (data?.errors && typeof data.errors === 'object') {
+          const details = Object.entries(data.errors)
+            .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : String(v)}`)
+            .join(' | ');
+          if (details) return `${base} (${details})`;
+        }
+        return String(base);
+      };
+
       if (mediaBase64 && !mediaUrl) {
         const clean = String(mediaBase64).includes(',')
           ? String(mediaBase64).split(',')[1]
           : String(mediaBase64);
+        const safeMime = mimeType || (mType === 'image' ? 'image/jpeg' : 'application/octet-stream');
+        const safeName = fileName || `attachment.${mType === 'image' ? 'jpg' : 'bin'}`;
         const buffer = Buffer.from(clean, 'base64');
-        const blob = new Blob([buffer], { type: mimeType || 'application/octet-stream' });
+        const blob = new Blob([buffer], { type: safeMime });
 
-        const form = new FormData();
-        form.append('chat_id', chatId);
-        if (caption) form.append('caption', caption);
-        const fieldName = mType === 'image' ? 'image' : mType === 'video' ? 'video' : mType === 'audio' ? 'voice' : 'file';
-        form.append(fieldName, blob, fileName || `attachment.${mType === 'image' ? 'jpg' : 'bin'}`);
+        // Try multipart/form-data with standard `media` field first, then retry with `file` if 422 validation fails
+        const tryMultipart = async (field: string) => {
+          const form = new FormData();
+          form.append('chat_id', chatId);
+          if (caption) form.append('caption', caption);
+          form.append(field, blob, safeName);
+          const r = await fetch(endpoint, { method: 'POST', headers: baseHeaders, body: form });
+          const d: any = await r.json().catch(() => ({}));
+          return { r, d };
+        };
 
-        wpRes = await fetch(endpoint, {
-          method: 'POST',
-          headers: baseHeaders,
-          body: form,
-        });
+        let attempt = await tryMultipart('media');
+        if (!attempt.r.ok && attempt.r.status === 422) {
+          attempt = await tryMultipart('file');
+        }
+        if (!attempt.r.ok && attempt.r.status === 422) {
+          // Last attempt: JSON payload with base64 media object / data URI
+          const dataUri = `data:${safeMime};base64,${clean}`;
+          const r = await fetch(endpoint, {
+            method: 'POST',
+            headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: chatId,
+              media: dataUri,
+              media_url: dataUri,
+              file: { mimetype: safeMime, filename: safeName, data: clean },
+              ...(caption ? { caption } : {}),
+            }),
+          });
+          const d: any = await r.json().catch(() => ({}));
+          attempt = { r, d };
+        }
+        wpRes = attempt.r;
+        wpData = attempt.d;
       } else {
-        const fieldName = mType === 'image' ? 'image' : mType === 'video' ? 'video' : mType === 'audio' ? 'voice' : 'file';
         wpRes = await fetch(endpoint, {
           method: 'POST',
           headers: { ...baseHeaders, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             chat_id: chatId,
-            [fieldName]: mediaUrl,
+            media_url: mediaUrl,
+            media: mediaUrl,
             url: mediaUrl,
             ...(caption ? { caption } : {}),
             ...(fileName ? { filename: fileName } : {}),
           }),
         });
+        wpData = await wpRes.json().catch(() => ({}));
       }
 
-      const wpData: any = await wpRes.json().catch(() => ({}));
-      if (!wpRes.ok || wpData?.error || wpData?.success === false) {
-        return res.status(wpRes.status || 400).json({
+      if (!wpRes.ok || wpData?.error || wpData?.success === false || wpData?.ok === false) {
+        return res.status(wpRes.ok ? 400 : wpRes.status).json({
           success: false,
-          error: wpData?.message || wpData?.error || `WAPilot media send failed (HTTP ${wpRes.status})`,
+          error: formatWapilotError(wpData, wpRes.status),
+          wapilotResponse: wpData,
         });
       }
 
