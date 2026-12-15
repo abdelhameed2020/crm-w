@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { processGatewaySync } from '../services/channels/gatewaySyncWorker';
 import { MessengerService } from '../services/channels/messenger.service';
+import { WapilotService } from '../services/channels/wapilot.service';
 import { SlaMonitorService } from '../services/assignment/SlaMonitorService';
 import { AutoAssignmentService } from '../services/assignment/AutoAssignmentService';
 import { NotificationsProvider } from '../features/notifications/NotificationsContext';
@@ -14,6 +15,9 @@ export const AppLayout: React.FC = () => {
 
   // Global background services: Inbound WhatsApp Sync, Messenger Sync, SLA Escalation, and Waiting Queue Processing
   useEffect(() => {
+    // 0. Detect if WAPilot API is configured on Vercel server so all team browsers/phones auto-route via WAPilot
+    WapilotService.probeServerConfig().catch(() => {});
+
     // 1. Process WhatsApp Gateway Sync periodically
     processGatewaySync();
     const syncTimer = setInterval(() => {

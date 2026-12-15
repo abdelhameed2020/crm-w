@@ -35,6 +35,25 @@ function normalizePhoneForWapilot(rawPhone: string): string {
 }
 
 export class WapilotService {
+  private static serverConfigured: boolean | null = null;
+
+  static async probeServerConfig(): Promise<boolean> {
+    if (this.serverConfigured !== null) return this.serverConfigured;
+    try {
+      const res = await fetch('/api/webhooks/wapilot');
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        this.serverConfigured = Boolean(data?.hasWapilotToken);
+        return this.serverConfigured;
+      }
+    } catch {
+      // Ignore probe error on local Vite dev server
+    }
+    this.serverConfigured = false;
+    return false;
+  }
+
   static getStoredConfig(): WapilotLocalConfig {
     try {
       const raw = localStorage.getItem(CHANNEL_STORAGE_KEY);
@@ -79,7 +98,8 @@ export class WapilotService {
 
   static isActiveForOutbound(): boolean {
     const cfg = this.getStoredConfig();
-    return Boolean(cfg.apiToken && cfg.isDefaultWhatsApp !== false);
+    if (cfg.isDefaultWhatsApp === false) return false;
+    return Boolean(cfg.apiToken || this.serverConfigured === true);
   }
 
   static async getChannelRecord(): Promise<ChannelAccount | null> {

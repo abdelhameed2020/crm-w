@@ -158,16 +158,33 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
 
     const wpData: any = await wpRes.json().catch(() => ({}));
-    if (!wpRes.ok || wpData?.error || wpData?.success === false) {
-      return res.status(wpRes.status || 400).json({
+    const isExplicitFailure =
+      !wpRes.ok ||
+      Boolean(wpData?.error) ||
+      wpData?.success === false ||
+      wpData?.ok === false ||
+      String(wpData?.status || '').toLowerCase() === 'error' ||
+      String(wpData?.status || '').toLowerCase() === 'failed';
+
+    if (isExplicitFailure) {
+      return res.status(wpRes.ok ? 400 : wpRes.status).json({
         success: false,
-        error: wpData?.message || wpData?.error || `WAPilot send failed (HTTP ${wpRes.status})`,
+        error:
+          wpData?.message ||
+          wpData?.error ||
+          `فشل إرسال الرسالة عبر WAPilot (HTTP ${wpRes.status})`,
+        wapilotResponse: wpData,
       });
     }
 
     return res.status(200).json({
       success: true,
-      externalMessageId: String(wpData?.message_id || wpData?.id || wpData?.data?.id || `wp_${Date.now()}`),
+      externalMessageId: String(
+        wpData?.message_id || wpData?.id || wpData?.data?.message_id || wpData?.data?.id || `wp_${Date.now()}`
+      ),
+      wapilotStatus: wpData?.status || wpData?.data?.status || 'queued',
+      instanceId: wapilotCfg.instanceId,
+      chatId,
       deliveredAt: Date.now(),
     });
   } catch (err: any) {
