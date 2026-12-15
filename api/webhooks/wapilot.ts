@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { getFirestoreDoc, hasServiceAccountConfig, upsertFirestoreDoc } from '../_lib/firestoreRest.js';
+import {
+  getFirestoreDoc,
+  hasServiceAccountConfig,
+  updateOutboundMessagesReceipt,
+  upsertFirestoreDoc,
+} from '../_lib/firestoreRest.js';
 
 interface VercelRequest extends IncomingMessage {
   query: Record<string, string | string[] | undefined>;
@@ -9,6 +14,25 @@ interface VercelRequest extends IncomingMessage {
 interface VercelResponse extends ServerResponse {
   status(code: number): VercelResponse;
   json(data: unknown): void;
+}
+
+function mapWapilotAckToStatus(msgObj: any): 'sent' | 'delivered' | 'read' | 'failed' | null {
+  const rawAck = msgObj?.ack;
+  if (typeof rawAck === 'number' || (typeof rawAck === 'string' && /^-?\d+$/.test(rawAck.trim()))) {
+    const num = Number(rawAck);
+    if (num < 0) return 'failed';
+    if (num === 1) return 'sent';
+    if (num === 2) return 'delivered';
+    if (num >= 3) return 'read'; // 3 = READ, 4 = PLAYED
+  }
+
+  const name = String(msgObj?.ackName || msgObj?.status || msgObj?.state || '').toUpperCase();
+  if (!name) return null;
+  if (name.includes('READ') || name.includes('PLAYED') || name.includes('SEEN')) return 'read';
+  if (name.includes('DELIVER') || name.includes('DEVICE')) return 'delivered';
+  if (name.includes('SENT') || name.includes('SERVER')) return 'sent';
+  if (name.includes('FAIL') || name.includes('ERROR')) return 'failed';
+  return null;
 }
 
 function normalizePhoneFromChatId(raw: string): { cleanPhone: string; digits: string } | null {
@@ -36,7 +60,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(200).json({
       status: 'ok',
       service: 'OmniCRM WAPilot Webhook',
-      eventsSupported: ['message', 'message.any'],
+      eventsSupported: ['message', 'message.any', 'message.ack', 'message.status'],
       hasWapilotToken: Boolean((process.env.WAPILOT_API_TOKEN || '').trim()),
       hasWapilotInstanceId: Boolean((process.env.WAPILOT_INSTANCE_ID || '').trim()),
       hasServiceAccount: hasServiceAccountConfig(),
@@ -71,6 +95,70 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       body?.data?.payload ||
       body?.data ||
       {};
+
+    // 1. Handle delivery & read receipt events (WAHA/WAPilot `message.ack` / `message.status` / `ack`)
+    const isAckEvent =
+      event === 'message.ack' ||
+      event === 'message_ack' ||
+      event === 'ack' ||
+      event.includes('status') ||
+      (msgObj?.ack !== undefined && !msgObj?.body && !msgObj?.text && !msgObj?.media);
+
+    if (isAckEvent) {
+      const targetStatus = mapWapilotAckToStatus(msgObj);
+      const ackChatRaw = String(
+        msgObj?.to ||
+          msgObj?.chat_id ||
+          msgObj?.from ||
+          msgObj?.remoteJid ||
+          msgObj?.key?.remoteJid ||
+          body?.chat_id ||
+          ''
+      );
+      const ackAltRaw = String(
+        msgObj?._data?.Info?.SenderAlt ||
+          msgObj?._data?.key?.remoteJidAlt ||
+          msgObj?.phone ||
+          ''
+      );
+      const ackNorm =
+        (ackAltRaw && !ackAltRaw.includes('@lid') ? normalizePhoneFromChatId(ackAltRaw) : null) ||
+        normalizePhoneFromChatId(ackChatRaw);
+
+      let updatedCount = 0;
+      if (targetStatus && ackNorm) {
+        const convId = `conv_wa_${ackNorm.digits}`;
+        const customerId = `cust_${ackNorm.digits}`;
+        const rawTs = Number(msgObj?.timestamp || body?.timestamp || 0);
+        const ackTs = rawTs > 1e12 ? rawTs : rawTs > 1e9 ? rawTs * 1000 : Date.now();
+        const extId = String(msgObj?.id || msgObj?.message_id || msgObj?.key?.id || '').trim() || undefined;
+
+        updatedCount = await updateOutboundMessagesReceipt({
+          conversationId: convId,
+          customerId,
+          targetStatus,
+          externalMessageId: extId,
+          upToTimestamp: ackTs + 5000,
+        });
+      }
+
+      await upsertFirestoreDoc('settings', 'wapilot_webhook_debug', {
+        receivedAt,
+        event,
+        topKeys,
+        ackRawChatId: ackChatRaw,
+        ackTargetStatus: targetStatus || 'unknown',
+        updatedCount,
+        status: 'ack_processed',
+      }).catch(() => {});
+
+      return res.status(200).json({
+        received: true,
+        event,
+        targetStatus,
+        updatedCount,
+      });
+    }
 
     const isMessageEvent =
       event.includes('message') ||
@@ -318,6 +406,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       timestamp,
       externalMessageId: rawMid,
     });
+
+    // When a customer sends a reply, all earlier outbound replies in this chat have definitely been read!
+    if (!isFromMe) {
+      await updateOutboundMessagesReceipt({
+        conversationId: convId,
+        customerId,
+        targetStatus: 'read',
+        upToTimestamp: timestamp,
+      }).catch(() => {});
+    }
 
     await upsertFirestoreDoc('settings', 'wapilot_webhook_debug', {
       receivedAt,

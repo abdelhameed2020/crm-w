@@ -1699,11 +1699,34 @@ export const InboxPage: React.FC = () => {
                               {isOutgoing && (
                                 <span className="inline-flex items-center gap-1">
                                   {msg.status === 'read' ? (
-                                    <CheckCheck className="w-3 h-3 text-cyan-300" />
+                                    <span
+                                      className="inline-flex items-center gap-0.5 px-1 py-[1px] rounded-full bg-white/95 text-[#0284c7] shadow-xs"
+                                      title={
+                                        msg.readAt
+                                          ? `تمت القراءة الساعة ${new Date(msg.readAt).toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })}`
+                                          : 'تمت القراءة بواسطة العميل'
+                                      }
+                                    >
+                                      <CheckCheck className="w-3.5 h-3.5 stroke-[2.6]" />
+                                    </span>
                                   ) : msg.status === 'delivered' ? (
-                                    <CheckCheck className="w-3 h-3" />
+                                    <span
+                                      className="inline-flex items-center text-white/90"
+                                      title={
+                                        msg.deliveredAt
+                                          ? `تم التسليم الساعة ${new Date(msg.deliveredAt).toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })}`
+                                          : 'تم التسليم لهاتف العميل'
+                                      }
+                                    >
+                                      <CheckCheck className="w-3.5 h-3.5 stroke-[2.2]" />
+                                    </span>
                                   ) : msg.status === 'sent' ? (
-                                    <Check className="w-3 h-3" />
+                                    <span
+                                      className="inline-flex items-center text-white/75"
+                                      title="تم الإرسال (بانتظار الاستلام)"
+                                    >
+                                      <Check className="w-3.5 h-3.5 stroke-[2.2]" />
+                                    </span>
                                   ) : msg.status === 'failed' || Date.now() - (msg.timestamp || 0) > 30000 ? (
                                     <span className="inline-flex items-center gap-1.5 text-red-200 font-semibold">
                                       <AlertTriangle className="w-3 h-3 text-red-300" />
@@ -1722,7 +1745,9 @@ export const InboxPage: React.FC = () => {
                                       )}
                                     </span>
                                   ) : (
-                                    <Loader2 className="w-3 h-3 animate-spin text-brand-200" />
+                                    <span className="inline-flex items-center" title="جارٍ الإرسال...">
+                                      <Loader2 className="w-3 h-3 animate-spin text-brand-200" />
+                                    </span>
                                   )}
                                 </span>
                               )}

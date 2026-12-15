@@ -1206,7 +1206,7 @@ export const SettingsPage: React.FC = () => {
                         https://crm-awladyahia.vercel.app/api/webhooks/wapilot
                       </div>
                       <p className="text-slate-500 text-right" dir="rtl">
-                        فعّل أحداث <span dir="ltr" className="font-mono">message</span> (أو <span dir="ltr" className="font-mono">message.any</span>) في إعدادات Webhooks داخل لوحة WAPilot.
+                        فعّل أحداث <span dir="ltr" className="font-mono">message</span> و <span dir="ltr" className="font-mono">message.ack</span> (لعلامات التسليم والقراءة الزرقاء ✓✓) في إعدادات Webhooks داخل لوحة WAPilot.
                       </p>
                     </div>
                   </div>

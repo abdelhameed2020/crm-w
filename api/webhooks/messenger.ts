@@ -1,6 +1,11 @@
 import crypto from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
-import { getFirestoreDoc, hasServiceAccountConfig, upsertFirestoreDoc } from '../_lib/firestoreRest.js';
+import {
+  getFirestoreDoc,
+  hasServiceAccountConfig,
+  updateOutboundMessagesReceipt,
+  upsertFirestoreDoc,
+} from '../_lib/firestoreRest.js';
 import { resolveMessengerPage } from '../_lib/metaMessenger.js';
 
 const GRAPH_VERSION = 'v21.0';
@@ -99,6 +104,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ];
 
         for (const event of messagingEvents) {
+          // Handle Messenger delivery & read receipt webhooks (watermark -> delivered / read blue ticks)
+          if (event.sender?.id && (event.delivery || event.read)) {
+            const receiptPsid = String(event.sender.id);
+            if (receiptPsid !== pageId) {
+              const receiptConvId = `conv_fb_${receiptPsid}`;
+              const receiptCustomerId = `cust_fb_${receiptPsid}`;
+              if (event.read?.watermark) {
+                await updateOutboundMessagesReceipt({
+                  conversationId: receiptConvId,
+                  customerId: receiptCustomerId,
+                  targetStatus: 'read',
+                  upToTimestamp: Number(event.read.watermark) + 5000,
+                }).catch(() => {});
+              } else if (event.delivery?.watermark) {
+                await updateOutboundMessagesReceipt({
+                  conversationId: receiptConvId,
+                  customerId: receiptCustomerId,
+                  targetStatus: 'delivered',
+                  upToTimestamp: Number(event.delivery.watermark) + 5000,
+                }).catch(() => {});
+              }
+            }
+            continue;
+          }
+
           // Skip echo messages sent by our own page
           if (event.message?.is_echo) continue;
           if (!event.sender?.id) continue;
@@ -218,6 +248,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (!msgOk) {
               console.error('[MessengerWebhook] Failed to upsert message:', msgId);
             }
+
+            // Customer replied -> mark previous outbound messages in this thread as read
+            await updateOutboundMessagesReceipt({
+              conversationId: convId,
+              customerId,
+              targetStatus: 'read',
+              upToTimestamp: timestamp,
+            }).catch(() => {});
           } catch (persistErr) {
             console.error('[MessengerWebhook] Firestore sync error:', persistErr);
           }

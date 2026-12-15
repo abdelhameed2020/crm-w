@@ -172,6 +172,150 @@ function fromFirestoreValue(val: Record<string, any>): any {
   return null;
 }
 
+const STATUS_RANK: Record<string, number> = {
+  failed: 0,
+  sending: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+};
+
+/**
+ * Upgrades outbound message status monotonically (sending -> sent -> delivered -> read)
+ * for a given conversation (optionally matching a specific externalMessageId or all outbound messages up to a timestamp).
+ */
+export async function updateOutboundMessagesReceipt(params: {
+  conversationId: string;
+  customerId?: string;
+  targetStatus: 'sent' | 'delivered' | 'read' | 'failed';
+  externalMessageId?: string;
+  upToTimestamp?: number;
+}): Promise<number> {
+  const sa = parseServiceAccount();
+  if (!sa) return 0;
+
+  const targetRank = STATUS_RANK[params.targetStatus] ?? 0;
+
+  try {
+    const token = await getGoogleAccessToken(sa);
+    const url = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents:runQuery`;
+
+    const queryMessagesByField = async (fieldPath: string, value: string) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'messages' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath },
+                op: 'EQUAL',
+                value: { stringValue: value },
+              },
+            },
+            select: {
+              fields: [
+                { fieldPath: 'senderType' },
+                { fieldPath: 'status' },
+                { fieldPath: 'timestamp' },
+                { fieldPath: 'externalMessageId' },
+              ],
+            },
+            limit: 120,
+          },
+        }),
+      });
+      if (!res.ok) return [] as any[];
+      return (await res.json()) as any[];
+    };
+
+    let rows = await queryMessagesByField('conversationId', params.conversationId);
+    const hasDocs = rows.some((r) => Boolean(r?.document?.name));
+    if (!hasDocs && params.customerId) {
+      rows = await queryMessagesByField('customerId', params.customerId);
+    }
+
+    const candidates: Array<{
+      docId: string;
+      currentStatus: string;
+      ts: number;
+      extId: string;
+    }> = [];
+
+    for (const row of rows) {
+      const doc = row?.document;
+      if (!doc?.name) continue;
+      const senderType = doc.fields?.senderType?.stringValue || '';
+      if (senderType !== 'employee') continue;
+
+      const docNameParts = String(doc.name).split('/');
+      const docId = docNameParts[docNameParts.length - 1];
+      const currentStatus = doc.fields?.status?.stringValue || 'sent';
+      const ts = Number(doc.fields?.timestamp?.integerValue || doc.fields?.timestamp?.doubleValue || 0);
+      const extId = doc.fields?.externalMessageId?.stringValue || '';
+      candidates.push({ docId, currentStatus, ts, extId });
+    }
+
+    if (candidates.length === 0) return 0;
+
+    // 1. Try exact externalMessageId match first (if provided)
+    let toUpdate = params.externalMessageId
+      ? candidates.filter(
+          (c) =>
+            c.extId === params.externalMessageId ||
+            c.docId === `msg_wp_${params.externalMessageId!.replace(/[^a-zA-Z0-9_-]/g, '_')}` ||
+            c.docId === `msg_fb_${params.externalMessageId!.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        )
+      : [];
+
+    // 2. For READ / DELIVERED watermarks or when externalMessageId doesn't match queue ID,
+    // upgrade all eligible outbound messages up to upToTimestamp (exact WhatsApp behavior: reading chat marks all prior messages read)
+    if (toUpdate.length === 0 || params.targetStatus === 'read') {
+      const cutoff = params.upToTimestamp || Date.now() + 60_000;
+      const watermarkMatches = candidates.filter((c) => c.ts <= cutoff);
+      const mergedMap = new Map<string, (typeof candidates)[0]>();
+      for (const item of [...toUpdate, ...watermarkMatches]) {
+        mergedMap.set(item.docId, item);
+      }
+      toUpdate = Array.from(mergedMap.values());
+    }
+
+    // Filter to strictly monotonic status upgrades (never downgrade read -> delivered)
+    const eligible = toUpdate.filter((c) => {
+      if (params.targetStatus === 'failed') {
+        return c.currentStatus === 'sending' || c.currentStatus === 'sent';
+      }
+      const currentRank = STATUS_RANK[c.currentStatus] ?? 0;
+      return targetRank > currentRank;
+    });
+
+    if (eligible.length === 0) return 0;
+
+    const now = Date.now();
+    // Cap batch to the 25 most recent eligible messages to stay fast and conserve writes
+    const recentEligible = eligible.sort((a, b) => b.ts - a.ts).slice(0, 25);
+
+    const results = await Promise.all(
+      recentEligible.map((item) =>
+        upsertFirestoreDoc('messages', item.docId, {
+          status: params.targetStatus,
+          ...(params.targetStatus === 'delivered' ? { deliveredAt: now } : {}),
+          ...(params.targetStatus === 'read' ? { readAt: now } : {}),
+        })
+      )
+    );
+
+    return results.filter(Boolean).length;
+  } catch (err) {
+    console.warn('[FirestoreRest] updateOutboundMessagesReceipt error:', err);
+    return 0;
+  }
+}
+
 export async function listConversationMessageIds(
   conversationId: string
 ): Promise<{ docIds: Set<string>; externalIds: Set<string> }> {

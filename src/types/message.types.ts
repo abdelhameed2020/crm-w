@@ -63,6 +63,8 @@ export interface Message {
   template?: TemplatePayload;
   status: MessageStatus;
   timestamp: number;
+  deliveredAt?: number;
+  readAt?: number;
   externalMessageId?: string; // ID assigned by Meta / WhatsApp / Messenger
   replyToMessageId?: string;
   errorMessage?: string;
